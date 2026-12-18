@@ -205,81 +205,79 @@ class MainActivity : Activity() {
         log.text = "Running DNS benchmark and TCP latency tests...\nPlease wait."
 
         worker.execute {
-            val dnsReports = try {
-                NetworkDiagnostics.benchmarkDns(this@MainActivity, 3)
-            } catch (e: Exception) {
-                emptyList()
-            }
-
-            val tcpReport = try {
-                NetworkDiagnostics.measureTcp(
-                    this@MainActivity,
-                    "1.1.1.1",
-                    443,
-                    5
+            try {
+                val dnsReports = NetworkDiagnostics.benchmarkDns(this@MainActivity, 3)
+                val tcpReport = NetworkDiagnostics.measureTcp(
+                    this@MainActivity, "1.1.1.1", 443, 5
                 )
-            } catch (e: Exception) {
-                null
-            }
 
-            val bestDns = dnsReports
-                .filter { it.averageMs != null && it.successes > 0 }
-                .minByOrNull { it.averageMs!! }
+                val bestDns = dnsReports
+                    .filter { it.averageMs != null && it.successes > 0 }
+                    .minByOrNull { it.averageMs!! }
 
-            val dnsResult = bestDns?.let {
-                "${it.server.substringBefore(" (")} / " +
-                    "${"%.1f".format(it.averageMs)} ms"
-            } ?: "Unavailable"
+                val dnsResult = bestDns?.let {
+                    "${it.server.substringBefore(" (")} / " +
+                        "${"%.1f".format(it.averageMs)} ms"
+                } ?: "Unavailable"
 
-            val tcpResult = tcpReport?.averageMs?.let {
-                "${"%.1f".format(it)} ms avg"
-            } ?: "Unavailable"
+                val tcpResult = tcpReport?.averageMs?.let {
+                    "${"%.1f".format(it)} ms avg"
+                } ?: "Unavailable"
 
-            val details = buildString {
-                append("NETWORK DIAGNOSTICS\n\n")
+                val details = buildString {
+                    append("NETWORK DIAGNOSTICS\n\n")
+                    append("TCP CONNECTIVITY — 1.1.1.1:443\n")
+                    if (tcpReport != null) {
+                        append("Successful: ${tcpReport.successes}/${tcpReport.attempts}\n")
+                        append("Average: ${tcpReport.averageMs?.let { "%.1f".format(it) } ?: "N/A"} ms\n")
+                        append("Minimum: ${tcpReport.minMs?.let { "$it ms" } ?: "N/A"}\n")
+                        append("Maximum: ${tcpReport.maxMs?.let { "$it ms" } ?: "N/A"}\n")
+                        append("Jitter: ${tcpReport.jitterMs?.let { "%.1f".format(it) } ?: "N/A"} ms\n")
+                        append("Failed attempts: ${"%.1f".format(tcpReport.lossPercent)}%\n")
+                    } else append("TCP test unavailable\n")
 
-                append("TCP CONNECTIVITY — 1.1.1.1:443\n")
-                if (tcpReport != null) {
-                    append("Successful: ${tcpReport.successes}/${tcpReport.attempts}\n")
-                    append("Average: ${tcpReport.averageMs?.let { "%.1f".format(it) } ?: "N/A"} ms\n")
-                    append("Minimum: ${tcpReport.minMs?.let { "$it ms" } ?: "N/A"}\n")
-                    append("Maximum: ${tcpReport.maxMs?.let { "$it ms" } ?: "N/A"}\n")
-                    append("Jitter: ${tcpReport.jitterMs?.let { "%.1f".format(it) } ?: "N/A"} ms\n")
-                    append("Failed attempts: ${"%.1f".format(tcpReport.lossPercent)}%\n")
-                } else {
-                    append("TCP test unavailable\n")
-                }
-
-                append("\nDNS BENCHMARK — UDP/53\n")
-                if (dnsReports.isEmpty()) {
-                    append("DNS tests unavailable\n")
-                } else {
-                    dnsReports.forEach {
+                    append("\nDNS BENCHMARK — UDP/53\n")
+                    if (dnsReports.isEmpty()) append("DNS tests unavailable\n")
+                    else dnsReports.forEach {
                         append("${it.server}\n")
                         append("  Success: ${it.successes}/${it.attempts}\n")
                         append("  Average: ${it.averageMs?.let { v -> "%.1f".format(v) } ?: "N/A"} ms\n")
                         append("  Failed: ${"%.1f".format(it.lossPercent)}%\n")
                     }
+
+                    append("\nNETWORK INTERFACE / MTU\n")
+                    append(NetworkDiagnostics.linkMtuSummary(this@MainActivity))
+                    append("\n\nNOTE\n")
+                    append("TCP connection time is not in-game ping.\n")
+                    append("DNS response time does not predict match latency.\n")
+                    append("No network settings were changed.")
                 }
 
-                append("\nNETWORK INTERFACE / MTU\n")
-                append(NetworkDiagnostics.linkMtuSummary(this@MainActivity))
-                append("\n")
-                append("\nNOTE\n")
-                append("TCP connection time is not in-game ping.\n")
-                append("DNS response time does not predict match latency.\n")
-                append("No network settings were changed.")
-            }
-
-            runOnUiThread {
-                dns.text = dnsResult
-                tcp.text = tcpResult
-                log.text = details
-                status.text = "DIAGNOSTICS COMPLETE"
-                testsComplete = true
-                enterButton.isEnabled = true
-                enterButton.alpha = 1f
-                testing = false
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    dns.text = dnsResult
+                    tcp.text = tcpResult
+                    log.text = details
+                    status.text = "DIAGNOSTICS COMPLETE"
+                    testsComplete = true
+                    enterButton.isEnabled = true
+                    enterButton.alpha = 1f
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    status.text = "DIAGNOSTICS FAILED"
+                    log.text = "Network test failed: ${e.javaClass.simpleName}\nPlease retry."
+                    testsComplete = false
+                    enterButton.isEnabled = false
+                    enterButton.alpha = 0.45f
+                }
+            } finally {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        testing = false
+                    }
+                }
             }
         }
     }

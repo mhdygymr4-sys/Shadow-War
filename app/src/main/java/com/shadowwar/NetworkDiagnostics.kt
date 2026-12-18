@@ -152,22 +152,25 @@ object NetworkDiagnostics {
         val network = cm.activeNetwork
         val count = attempts.coerceIn(1, 5)
 
-        return dnsServers.map { server ->
-            val times = mutableListOf<Long>()
+        val timesByServer = dnsServers.associate { it.address to mutableListOf<Long>() }
 
-            repeat(count) {
+        repeat(count) {
+            dnsServers.shuffled().forEach { server ->
                 val result = dnsOnce(network, server.address)
                 if (result.success && result.latencyMs != null) {
-                    times.add(result.latencyMs)
+                    timesByServer[server.address]?.add(result.latencyMs)
                 }
             }
+        }
+
+        return dnsServers.map { server ->
+            val times = timesByServer[server.address].orEmpty()
 
             DnsReport(
                 server = server.name + " (" + server.address + ")",
                 attempts = count,
                 successes = times.size,
-                averageMs = if (times.isEmpty()) null
-                    else times.average(),
+                averageMs = if (times.isEmpty()) null else times.average(),
                 lossPercent = (count - times.size) * 100.0 / count
             )
         }

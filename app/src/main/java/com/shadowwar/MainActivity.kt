@@ -196,13 +196,13 @@ class MainActivity : Activity() {
     }
 
     private fun runTests() {
-        if (running) return
+        if (testing) return
 
-        running = true
+        testing = true
         status.text = "TESTING NETWORK..."
-        dnsValue.text = "Benchmarking..."
-        tcpValue.text = "Measuring..."
-        logValue.text = "Running DNS benchmark and TCP latency tests...\nPlease wait."
+        dns.text = "Benchmarking..."
+        tcp.text = "Measuring..."
+        log.text = "Running DNS benchmark and TCP latency tests...\nPlease wait."
 
         worker.execute {
             val dnsReports = try {
@@ -272,13 +272,33 @@ class MainActivity : Activity() {
             }
 
             runOnUiThread {
-                dnsValue.text = dnsResult
-                tcpValue.text = tcpResult
-                logValue.text = details
+                dns.text = dnsResult
+                tcp.text = tcpResult
+                log.text = details
                 status.text = "DIAGNOSTICS COMPLETE"
-                running = false
+                testsComplete = true
+                enterButton.isEnabled = true
+                enterButton.alpha = 1f
+                testing = false
             }
         }
+    }
+
+    private fun launchSelectedGame() {
+        val game = games.getOrNull(gamePicker.selectedItemPosition)
+        if (game == null || game.packageName.isBlank()) {
+            Toast.makeText(this, "Select a supported installed game.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val launchIntent = packageManager.getLaunchIntentForPackage(game.packageName)
+        if (launchIntent == null) {
+            Toast.makeText(this, "Game not installed or not visible to Shadow War.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(launchIntent)
     }
 
     override fun onDestroy() {

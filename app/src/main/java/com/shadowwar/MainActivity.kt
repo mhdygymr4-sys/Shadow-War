@@ -1,8 +1,13 @@
 package com.shadowwar
 
 import android.app.Activity
+import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.Path
+import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -11,26 +16,38 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
-    private lateinit var status: TextView
-    private lateinit var dnsValue: TextView
-    private lateinit var tcpValue: TextView
-    private lateinit var networkValue: TextView
-    private lateinit var logValue: TextView
-    private var running = false
-
-    private val bg = Color.rgb(5, 10, 8)
-    private val panel = Color.rgb(14, 25, 19)
-    private val green = Color.rgb(77, 255, 139)
-    private val muted = Color.rgb(155, 180, 164)
+    private val bg = Color.rgb(5, 9, 8)
+    private val panel = Color.rgb(13, 23, 18)
+    private val green = Color.rgb(73, 255, 139)
+    private val muted = Color.rgb(145, 169, 153)
     private val white = Color.rgb(235, 245, 238)
+
+    private lateinit var status: TextView
+    private lateinit var network: TextView
+    private lateinit var dns: TextView
+    private lateinit var tcp: TextView
+    private lateinit var log: TextView
+    private lateinit var gamePicker: Spinner
+    private lateinit var startButton: Button
+    private lateinit var enterButton: Button
+    private var testing = false
+    private var testsComplete = false
+
+    private val games = listOf(
+        Game("Call of Duty: Mobile", "com.activision.callofduty.shooter"),
+        Game("PUBG Mobile", "com.tencent.ig"),
+        Game("Free Fire", "com.dts.freefireth"),
+        Game("Other / Manual", "")
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = bg
         window.navigationBarColor = bg
+        @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         buildUi()
         refreshNetwork()
     }
@@ -38,177 +55,227 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(22, 12, 22, 12)
             setBackgroundColor(bg)
-            setPadding(22, 14, 22, 14)
         }
 
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val brand = TextView(this).apply {
             text = "SHADOW WAR"
             textSize = 25f
             setTextColor(green)
             typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
         }
-        val sub = TextView(this).apply {
-            text = "  /  LOCAL NETWORK ENGINE"
-            textSize = 11f
-            setTextColor(muted)
-        }
         header.addView(brand)
-        header.addView(sub)
+        header.addView(TextView(this).apply {
+            text = "   /   LOCAL GAME NETWORK LAB"
+            textSize = 10f
+            setTextColor(muted)
+        })
         status = TextView(this).apply {
-            text = "READY  •  DIAGNOSTICS ONLY"
+            text = "SYSTEM READY"
             textSize = 11f
             setTextColor(green)
             gravity = Gravity.END
+            typeface = Typeface.DEFAULT_BOLD
         }
         header.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(header)
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 18, 0, 0)
+            setPadding(0, 12, 0, 0)
         }
 
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 12, 0)
         }
-        left.addView(sectionTitle("GAME PROFILE"))
-        val game = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("Call of Duty Mobile", "PUBG Mobile", "Free Fire", "Other")
-            )
+        left.addView(section("TARGET GAME"))
+        gamePicker = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, games.map { it.name })
         }
-        left.addView(game, matchWrap())
-        left.addView(sectionTitle("NETWORK SNAPSHOT"))
-        networkValue = valueText("Checking network…")
-        left.addView(card(networkValue), LinearLayout.LayoutParams(-1, 0, 1f))
-        body.addView(left, LinearLayout.LayoutParams(0, -1, 1.05f))
+        left.addView(gamePicker, LinearLayout.LayoutParams(-1, 46))
+        left.addView(section("LIVE NETWORK SNAPSHOT"))
+        network = bodyText("Reading active network…")
+        left.addView(panel(network), LinearLayout.LayoutParams(-1, 0, 1f))
+        val radar = RadarView()
+        left.addView(radar, LinearLayout.LayoutParams(-1, 0, 1.15f).apply { topMargin = 10 })
 
-        val right = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(14, 0, 0, 0)
-        }
-        val metrics = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val dnsBox = metricCard("DNS TEST", "Not tested")
-        dnsValue = dnsBox.second
-        val tcpBox = metricCard("TCP CONNECT", "Not tested")
-        tcpValue = tcpBox.second
-        metrics.addView(dnsBox.first, LinearLayout.LayoutParams(0, 92, 1f))
-        metrics.addView(tcpBox.first, LinearLayout.LayoutParams(0, 92, 1f).apply { leftMargin = 10 })
-        right.addView(metrics)
+        body.addView(left, LinearLayout.LayoutParams(0, -1, 0.92f))
 
-        right.addView(sectionTitle("ENGINE STATUS"))
-        logValue = valueText(
-            "• DNS probe: ready\n" +
-            "• TCP reachability: ready\n" +
-            "• MTU discovery: pending safe probe design\n" +
-            "• UDP tunnel: not enabled\n" +
-            "• Packet capture/logging: disabled"
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val metricRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val dnsCard = metric("DNS BENCHMARK", "Not tested")
+        dns = dnsCard.second
+        val tcpCard = metric("TCP REACHABILITY", "Not tested")
+        tcp = tcpCard.second
+        metricRow.addView(dnsCard.first, LinearLayout.LayoutParams(0, 88, 1f))
+        metricRow.addView(tcpCard.first, LinearLayout.LayoutParams(0, 88, 1f).apply { leftMargin = 9 })
+        right.addView(metricRow)
+        right.addView(section("ENGINE REPORT"))
+        log = bodyText(
+            "READY  •  Diagnostics only\\n" +
+            "DNS benchmark: pending\\n" +
+            "TCP reachability: pending\\n" +
+            "Path MTU: not tested\\n" +
+            "Local VPN: not implemented\\n" +
+            "Packet optimization: not active"
         )
-        right.addView(card(logValue), LinearLayout.LayoutParams(-1, 0, 1f))
-
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val test = Button(this).apply {
-            text = "RUN NETWORK TESTS"
+        right.addView(panel(log), LinearLayout.LayoutParams(-1, 0, 1f))
+        startButton = Button(this).apply {
+            text = "START  •  ANALYZE NETWORK"
             setTextColor(Color.BLACK)
             setBackgroundColor(green)
             setOnClickListener { runTests() }
         }
-        val refresh = Button(this).apply {
-            text = "REFRESH"
+        right.addView(startButton, LinearLayout.LayoutParams(-1, 50).apply { topMargin = 9 })
+        enterButton = Button(this).apply {
+            text = "ENTER SELECTED GAME"
             setTextColor(white)
-            setBackgroundColor(panel)
-            setOnClickListener { refreshNetwork() }
+            setBackgroundColor(Color.rgb(27, 45, 35))
+            isEnabled = false
+            alpha = 0.45f
+            setOnClickListener { launchSelectedGame() }
         }
-        buttons.addView(test, LinearLayout.LayoutParams(0, 52, 1f))
-        buttons.addView(refresh, LinearLayout.LayoutParams(0, 52, 1f).apply { leftMargin = 10 })
-        right.addView(buttons)
+        right.addView(enterButton, LinearLayout.LayoutParams(-1, 46).apply { topMargin = 7 })
         body.addView(right, LinearLayout.LayoutParams(0, -1, 1.35f))
 
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
     }
 
-    private fun sectionTitle(s: String) = TextView(this).apply {
-        text = s
-        textSize = 11f
+    private fun section(value: String) = TextView(this).apply {
+        text = value
+        textSize = 10f
         setTextColor(green)
         typeface = Typeface.DEFAULT_BOLD
-        setPadding(0, 12, 0, 7)
+        setPadding(0, 9, 0, 6)
     }
 
-    private fun valueText(s: String) = TextView(this).apply {
-        text = s
-        textSize = 13f
+    private fun bodyText(value: String) = TextView(this).apply {
+        text = value
+        textSize = 12f
         setTextColor(white)
         setPadding(12, 10, 12, 10)
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
     }
 
-    private fun card(content: TextView) = FrameLayout(this).apply {
+    private fun panel(content: TextView) = FrameLayout(this).apply {
         setBackgroundColor(panel)
         addView(content)
     }
 
-    private fun metricCard(title: String, initial: String): Pair<View, TextView> {
+    private fun metric(title: String, initial: String): Pair<View, TextView> {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(12, 10, 12, 8)
+            setPadding(12, 9, 10, 7)
             setBackgroundColor(panel)
         }
         box.addView(TextView(this).apply {
             text = title
-            textSize = 10f
+            textSize = 9f
             setTextColor(green)
             typeface = Typeface.DEFAULT_BOLD
         })
         val value = TextView(this).apply {
             text = initial
-            textSize = 17f
+            textSize = 16f
             setTextColor(white)
-            setPadding(0, 9, 0, 0)
+            setPadding(0, 8, 0, 0)
         }
         box.addView(value)
-        return Pair(box, value)
+        return box to value
     }
-
-    private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)
 
     private fun refreshNetwork() {
         worker.execute {
-            val info = NetworkDiagnostics.networkSummary(this)
-            runOnUiThread { networkValue.text = info }
+            val result = NetworkDiagnostics.networkSummary(this)
+            runOnUiThread { network.text = result }
         }
     }
 
     private fun runTests() {
-        if (running) return
-        running = true
-        status.text = "TESTING…"
-        dnsValue.text = "Testing…"
-        tcpValue.text = "Testing…"
+        if (testing) return
+        testing = true
+        testsComplete = false
+        startButton.isEnabled = false
+        enterButton.isEnabled = false
+        enterButton.alpha = 0.45f
+        status.text = "RUNNING TESTS…"
+        dns.text = "Testing…"
+        tcp.text = "Testing…"
+        log.text = "PHASE 1 / 2  •  DNS resolver benchmark\\nPHASE 2 / 2  •  TCP reachability\\n\\nNo settings are changed during diagnostics."
         worker.execute {
-            val dns = NetworkDiagnostics.dnsProbe("1.1.1.1")
-            val tcp = NetworkDiagnostics.tcpConnect("1.1.1.1", 443)
+            val dnsResults = NetworkDiagnostics.benchmarkDns()
+            val tcpResult = NetworkDiagnostics.tcpProbe("1.1.1.1", 443)
             runOnUiThread {
-                dnsValue.text = dns
-                tcpValue.text = tcp
-                status.text = "TEST COMPLETE"
-                running = false
+                val best = dnsResults.firstOrNull { it.reachable }
+                dns.text = best?.let { "${it.name}  •  ${it.latencyMs} ms" } ?: "No response"
+                tcp.text = tcpResult.latencyMs?.let { "$it ms" } ?: "Unavailable"
+                val dnsLines = dnsResults.joinToString("\\n") {
+                    "${it.name.padEnd(10)} ${it.latencyMs?.let { ms -> "$ms ms" } ?: it.detail}"
+                }
+                log.text = "$dnsLines\\n\\nTCP 1.1.1.1:443  ${tcpResult.latencyMs?.let { "${it} ms" } ?: "Unavailable"}\\n\\nRESULT: Diagnostics complete. No MTU, DNS, or VPN settings were changed."
+                status.text = "DIAGNOSTICS COMPLETE"
+                startButton.text = "RUN TESTS AGAIN"
+                startButton.isEnabled = true
+                enterButton.isEnabled = true
+                enterButton.alpha = 1f
+                testing = false
+                testsComplete = true
             }
         }
+    }
+
+    private fun launchSelectedGame() {
+        if (!testsComplete) return
+        val game = games[gamePicker.selectedItemPosition]
+        if (game.packageName.isBlank()) {
+            Toast.makeText(this, "Choose a supported installed game profile.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = packageManager.getLaunchIntentForPackage(game.packageName)
+        if (intent == null) {
+            Toast.makeText(this, "${game.name} is not installed or its package is unavailable.", Toast.LENGTH_LONG).show()
+            return
+        }
+        startActivity(intent)
     }
 
     override fun onDestroy() {
         worker.shutdownNow()
         super.onDestroy()
+    }
+
+    private data class Game(val name: String, val packageName: String)
+
+    private inner class RadarView : View(this@MainActivity) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val radius = minOf(width, height) * 0.38f
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.2f
+            paint.color = Color.rgb(28, 83, 53)
+            for (factor in floatArrayOf(1f, 0.68f, 0.36f)) {
+                canvas.drawCircle(cx, cy, radius * factor, paint)
+            }
+            canvas.drawLine(cx - radius, cy, cx + radius, cy, paint)
+            canvas.drawLine(cx, cy - radius, cx, cy + radius, paint)
+            paint.color = green
+            paint.strokeWidth = 2.4f
+            canvas.drawArc(cx - radius, cy - radius, cx + radius, cy + radius, -42f, 72f, false, paint)
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(cx, cy, 4f, paint)
+            paint.textSize = 10f
+            paint.typeface = Typeface.DEFAULT_BOLD
+            canvas.drawText("LOCAL LINK RADAR", 10f, 16f, paint)
+            paint.color = muted
+            paint.textSize = 9f
+            canvas.drawText("PASSIVE • NO PACKET CAPTURE", 10f, height - 8f, paint)
+        }
     }
 }

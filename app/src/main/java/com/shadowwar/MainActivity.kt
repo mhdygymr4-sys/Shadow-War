@@ -282,7 +282,64 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun launchSelectedGame() {
+
+    private fun selectedShadowPackage(): String {
+        val selected = gamePicker.selectedItem?.toString()?.lowercase().orEmpty()
+        return when {
+            "call of duty" in selected || "cod" in selected ->
+                "com.activision.callofduty.shooter"
+            "pubg" in selected ->
+                "com.tencent.ig"
+            "free fire" in selected || "freefire" in selected ->
+                "com.dts.freefireth"
+            else -> ""
+        }
+    }
+
+    private fun requestShadowVpn() {
+        val gamePackage = selectedShadowPackage()
+        if (gamePackage.isBlank()) {
+            status.text = "SELECT A SUPPORTED GAME"
+            return
+        }
+
+        val permission = android.net.VpnService.prepare(this)
+        if (permission != null) {
+            startActivityForResult(permission, 7412)
+        } else {
+            startShadowVpn(gamePackage)
+        }
+    }
+
+    private fun startShadowVpn(gamePackage: String) {
+        val intent = android.content.Intent(this, com.shadowwar.engine.ShadowVpnService::class.java)
+            .putExtra(com.shadowwar.engine.ShadowVpnService.EXTRA_PACKAGE, gamePackage)
+
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            status.text = "STARTING LOCAL VPN..."
+        } catch (e: Exception) {
+            status.text = "VPN START FAILED: ${e.message}"
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 7412) {
+            if (resultCode == RESULT_OK) {
+                val gamePackage = selectedShadowPackage()
+                if (gamePackage.isNotBlank()) startShadowVpn(gamePackage)
+            } else {
+                status.text = "VPN PERMISSION DENIED"
+            }
+        }
+    }
+
+private fun launchSelectedGame() {
         val game = games.getOrNull(gamePicker.selectedItemPosition)
         if (game == null || game.packageName.isBlank()) {
             Toast.makeText(this, "Select a supported installed game.", Toast.LENGTH_LONG).show()

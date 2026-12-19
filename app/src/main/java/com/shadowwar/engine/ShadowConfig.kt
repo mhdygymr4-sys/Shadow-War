@@ -4,8 +4,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object ShadowConfig {
-    fun create(mtu: Int = 1280): String {
+    fun create(mtu: Int = 1280, dnsServer: String = "1.1.1.1"): String {
         val safeMtu = mtu.coerceIn(1280, 1500)
+        val safeDns = dnsServer.takeIf {
+            it in setOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "94.140.14.14")
+        } ?: "1.1.1.1"
 
         val tun = JSONObject()
             .put("type", "tun")
@@ -24,7 +27,7 @@ object ShadowConfig {
                 JSONObject()
                     .put("type", "udp")
                     .put("tag", "shadowwar-dns")
-                    .put("server", "1.1.1.1")
+                    .put("server", safeDns)
             ))
             .put("final", "shadowwar-dns")
 

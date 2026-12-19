@@ -295,6 +295,18 @@ object NetworkDiagnostics {
             "IP addresses: $addresses"
     }
 
+    fun recommendedTunMtu(context: Context): Int {
+        if (android.os.Build.VERSION.SDK_INT < 29) return 1280
+        return runCatching {
+            val cm = context.getSystemService(
+                Context.CONNECTIVITY_SERVICE
+            ) as ConnectivityManager
+            val network = cm.activeNetwork ?: return@runCatching 1280
+            val mtu = cm.getLinkProperties(network)?.mtu ?: 0
+            if (mtu > 0) mtu.coerceIn(1280, 1500) else 1280
+        }.getOrDefault(1280)
+    }
+
     fun dnsProbe(server: String): String {
         val result = dnsOnce(null, server)
         return if (result.success) "${result.latencyMs} ms"

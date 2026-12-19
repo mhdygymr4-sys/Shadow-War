@@ -20,7 +20,14 @@ import java.util.concurrent.Executors
 
 class ShadowVpnService : VpnService() {
     companion object {
+        @Volatile var engineRunning = false
+            private set
+        @Volatile var engineStarting = false
+            private set
+
         const val EXTRA_PACKAGE = "shadowwar.game.package"
+        const val EXTRA_MTU = "shadowwar.tun.mtu"
+        const val EXTRA_DNS = "shadowwar.dns.server"
         const val ACTION_STATUS = "com.shadowwar.VPN_STATUS"
         private const val CHANNEL = "shadowwar_vpn"
         private const val NOTIFICATION_ID = 7101
@@ -30,29 +37,54 @@ class ShadowVpnService : VpnService() {
     private var commandServer: CommandServer? = null
     private var tunDescriptor: ParcelFileDescriptor? = null
     @Volatile private var running = false
+    @Volatile private var failedStart = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (engineRunning || engineStarting) {
+            Log.w("ShadowWar", "Duplicate start request ignored")
+            return START_NOT_STICKY
+        }
+
+        failedStart = false
+        running = false
+        engineRunning = false
+        engineStarting = true
         val gamePackage = intent?.getStringExtra(EXTRA_PACKAGE).orEmpty()
+        val mtu = intent?.getIntExtra(EXTRA_MTU, 1280) ?: 1280
+        val dnsServer = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
         if (gamePackage.isBlank()) {
+            engineStarting = false
             stopSelf()
             return START_NOT_STICKY
         }
 
-        startForegroundCompat()
+        sendStatus("STARTING", "Preparing local VPN for selected app")
+        try {
+            startForegroundCompat()
+        } catch (e: Exception) {
+            failedStart = true
+            engineStarting = false
+            Log.e("ShadowWar", "Foreground start failed", e)
+            sendStatus("ERROR", e.message ?: "Foreground service failed")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
         worker.execute {
             try {
-                startEngine(gamePackage)
+                startEngine(gamePackage, mtu, dnsServer)
             } catch (e: Exception) {
                 Log.e("ShadowWar", "VPN start failed", e)
+                failedStart = true
+                stopEngine(false)
                 sendStatus("ERROR", e.message ?: "Engine start failed")
-                stopEngine()
                 stopSelf()
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startEngine(gamePackage: String) {
+    private fun startEngine(gamePackage: String, mtu: Int, dnsServer: String) {
         val platform = createPlatform()
         val handler = createHandler()
 
@@ -64,9 +96,12 @@ class ShadowVpnService : VpnService() {
             includePackage = stringIterator(listOf(gamePackage))
         }
 
-        server.startOrReloadService(ShadowConfig.create(), overrides)
+        server.startOrReloadService(ShadowConfig.create(mtu, dnsServer), overrides)
+        if (tunDescriptor == null) error("VPN tunnel was not established")
         running = true
-        sendStatus("ACTIVE", "Local direct route started")
+        engineStarting = false
+        engineRunning = true
+        sendStatus("ACTIVE", "VPN tunnel established for selected app")
     }
 
     private fun createPlatform(): PlatformInterface {
@@ -247,19 +282,26 @@ class ShadowVpnService : VpnService() {
     }
 
     private fun sendStatus(state: String, message: String) {
+        getSharedPreferences("shadow_vpn_status", MODE_PRIVATE).edit()
+            .putString("state", state)
+            .putString("message", message)
+            .apply()
+
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName)
             .putExtra("state", state)
             .putExtra("message", message))
     }
 
-    private fun stopEngine() {
+    private fun stopEngine(notify: Boolean = true) {
         running = false
+        engineRunning = false
+        engineStarting = false
         runCatching { commandServer?.closeService() }
         runCatching { commandServer?.close() }
         commandServer = null
         runCatching { tunDescriptor?.close() }
         tunDescriptor = null
-        sendStatus("STOPPED", "VPN stopped")
+        if (notify) sendStatus("STOPPED", "VPN stopped")
     }
 
     override fun onRevoke() {
@@ -269,7 +311,7 @@ class ShadowVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        stopEngine()
+        stopEngine(!failedStart)
         worker.shutdownNow()
         super.onDestroy()
     }

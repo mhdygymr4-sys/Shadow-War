@@ -2,6 +2,10 @@ package com.shadowwar
 
 import android.app.Activity
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.os.Build
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -33,12 +37,96 @@ class MainActivity : Activity() {
     private var testing = false
     private var testsComplete = false
 
-    private val games = listOf(
-        Game("Call of Duty: Mobile", "com.activision.callofduty.shooter"),
-        Game("PUBG Mobile", "com.tencent.ig"),
-        Game("Free Fire", "com.dts.freefireth"),
-        Game("Other / Manual", "")
-    )
+    private val games = mutableListOf<Game>()
+    private var selectedDns = "1.1.1.1"
+    private var selectedMtu = 1280
+    private var pendingGamePackage = ""
+    private var statusReceiverRegistered = false
+
+    private val vpnStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != com.shadowwar.engine.ShadowVpnService.ACTION_STATUS) return
+            val state = intent.getStringExtra("state") ?: return
+            val message = intent.getStringExtra("message").orEmpty()
+
+            when (state) {
+                "STARTING" -> {
+                    status.text = "VPN STARTING"
+                    enterButton.isEnabled = false
+                    enterButton.alpha = 0.45f
+                }
+                "ACTIVE" -> {
+                    status.text = "VPN ACTIVE"
+                    enterButton.isEnabled = testsComplete
+                    enterButton.alpha = if (testsComplete) 1f else 0.45f
+                    log.append("\n\nVPN: $message")
+                }
+                "ERROR" -> {
+                    status.text = "VPN ERROR"
+                    enterButton.isEnabled = false
+                    enterButton.alpha = 0.45f
+                    log.append("\n\nERROR: $message")
+                }
+                "STOPPED" -> {
+                    status.text = "VPN STOPPED"
+                    enterButton.isEnabled = false
+                    enterButton.alpha = 0.45f
+                    log.append("\n\n$message")
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!statusReceiverRegistered) {
+            val filter = IntentFilter(com.shadowwar.engine.ShadowVpnService.ACTION_STATUS)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(vpnStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(vpnStatusReceiver, filter)
+            }
+            statusReceiverRegistered = true
+        }
+
+        val saved = getSharedPreferences("shadow_vpn_status", MODE_PRIVATE)
+        val state = saved.getString("state", null)
+        val message = saved.getString("message", "").orEmpty()
+        val live = com.shadowwar.engine.ShadowVpnService.engineRunning
+
+        when {
+            state == "ACTIVE" && live -> {
+                status.text = "VPN ACTIVE"
+                enterButton.isEnabled = testsComplete
+                enterButton.alpha = if (testsComplete) 1f else 0.45f
+                log.append("\n\nVPN: $message")
+            }
+            state == "STARTING" && com.shadowwar.engine.ShadowVpnService.engineStarting -> {
+                status.text = "VPN STARTING"
+                enterButton.isEnabled = false
+                enterButton.alpha = 0.45f
+            }
+            state == "ERROR" -> {
+                status.text = "VPN ERROR"
+                enterButton.isEnabled = false
+                enterButton.alpha = 0.45f
+            }
+            else -> {
+                status.text = "VPN STOPPED"
+                enterButton.isEnabled = false
+                enterButton.alpha = 0.45f
+            }
+        }
+    }
+
+    override fun onStop() {
+        if (statusReceiverRegistered) {
+            unregisterReceiver(vpnStatusReceiver)
+            statusReceiverRegistered = false
+        }
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,6 +136,7 @@ class MainActivity : Activity() {
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        loadLaunchableApps()
         buildUi()
         refreshNetwork()
     }
@@ -119,7 +208,7 @@ class MainActivity : Activity() {
             "DNS benchmark: pending\\n" +
             "TCP reachability: pending\\n" +
             "Path MTU: not tested\\n" +
-            "Local VPN: not implemented\\n" +
+            "Local VPN: implemented; awaiting start\\n" +
             "Packet optimization: not active"
         )
         right.addView(panel(log), LinearLayout.LayoutParams(-1, 0, 1f))
@@ -196,7 +285,7 @@ class MainActivity : Activity() {
     }
 
     private fun runTests() {
-        if (testing) return
+        if (testing || com.shadowwar.engine.ShadowVpnService.engineRunning || com.shadowwar.engine.ShadowVpnService.engineStarting) return
 
         testing = true
         status.text = "TESTING NETWORK..."
@@ -214,6 +303,13 @@ class MainActivity : Activity() {
                 val bestDns = dnsReports
                     .filter { it.averageMs != null && it.successes > 0 }
                     .minByOrNull { it.averageMs!! }
+
+                selectedDns = bestDns?.server
+                    ?.substringAfterLast("(")
+                    ?.substringBefore(")")
+                    ?.takeIf { it in setOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "94.140.14.14") }
+                    ?: "1.1.1.1"
+                selectedMtu = NetworkDiagnostics.recommendedTunMtu(this@MainActivity)
 
                 val dnsResult = bestDns?.let {
                     "${it.server.substringBefore(" (")} / " +
@@ -250,7 +346,9 @@ class MainActivity : Activity() {
                     append("\n\nNOTE\n")
                     append("TCP connection time is not in-game ping.\n")
                     append("DNS response time does not predict match latency.\n")
-                    append("No network settings were changed.")
+                    append("Selected DNS: $selectedDns\n")
+                    append("Selected TUN MTU: $selectedMtu\n")
+                    append("MTU is based on reported interface data, not path-MTU discovery.")
                 }
 
                 runOnUiThread {
@@ -258,10 +356,11 @@ class MainActivity : Activity() {
                     dns.text = dnsResult
                     tcp.text = tcpResult
                     log.text = details
-                    status.text = "DIAGNOSTICS COMPLETE"
+                    status.text = "DIAGNOSTICS COMPLETE — STARTING VPN"
                     testsComplete = true
-                    enterButton.isEnabled = true
-                    enterButton.alpha = 1f
+                    enterButton.isEnabled = false
+                    enterButton.alpha = 0.45f
+                    requestShadowVpn()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -283,17 +382,25 @@ class MainActivity : Activity() {
     }
 
 
+    private fun loadLaunchableApps() {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val discovered = packageManager.queryIntentActivities(launcher, 0)
+            .mapNotNull { info ->
+                val activityInfo = info.activityInfo ?: return@mapNotNull null
+                val pkg = activityInfo.packageName
+                if (pkg == packageName) null
+                else Game(info.loadLabel(packageManager).toString(), pkg)
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.name.lowercase() }
+
+        games.clear()
+        games.addAll(discovered)
+        if (games.isEmpty()) games.add(Game("No launchable apps found", ""))
+    }
+
     private fun selectedShadowPackage(): String {
-        val selected = gamePicker.selectedItem?.toString()?.lowercase().orEmpty()
-        return when {
-            "call of duty" in selected || "cod" in selected ->
-                "com.activision.callofduty.shooter"
-            "pubg" in selected ->
-                "com.tencent.ig"
-            "free fire" in selected || "freefire" in selected ->
-                "com.dts.freefireth"
-            else -> ""
-        }
+        return games.getOrNull(gamePicker.selectedItemPosition)?.packageName.orEmpty()
     }
 
     private fun requestShadowVpn() {
@@ -303,10 +410,12 @@ class MainActivity : Activity() {
             return
         }
 
+        pendingGamePackage = gamePackage
         val permission = android.net.VpnService.prepare(this)
         if (permission != null) {
             startActivityForResult(permission, 7412)
         } else {
+            pendingGamePackage = ""
             startShadowVpn(gamePackage)
         }
     }
@@ -314,6 +423,8 @@ class MainActivity : Activity() {
     private fun startShadowVpn(gamePackage: String) {
         val intent = android.content.Intent(this, com.shadowwar.engine.ShadowVpnService::class.java)
             .putExtra(com.shadowwar.engine.ShadowVpnService.EXTRA_PACKAGE, gamePackage)
+            .putExtra(com.shadowwar.engine.ShadowVpnService.EXTRA_MTU, selectedMtu)
+            .putExtra(com.shadowwar.engine.ShadowVpnService.EXTRA_DNS, selectedDns)
 
         try {
             if (android.os.Build.VERSION.SDK_INT >= 26) {
@@ -331,15 +442,20 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 7412) {
             if (resultCode == RESULT_OK) {
-                val gamePackage = selectedShadowPackage()
+                val gamePackage = pendingGamePackage
+                pendingGamePackage = ""
                 if (gamePackage.isNotBlank()) startShadowVpn(gamePackage)
             } else {
+                pendingGamePackage = ""
+                testsComplete = false
                 status.text = "VPN PERMISSION DENIED"
+                enterButton.isEnabled = false
+                enterButton.alpha = 0.45f
             }
         }
     }
 
-private fun launchSelectedGame() {
+    private fun launchSelectedGame() {
         val game = games.getOrNull(gamePicker.selectedItemPosition)
         if (game == null || game.packageName.isBlank()) {
             Toast.makeText(this, "Select a supported installed game.", Toast.LENGTH_LONG).show()

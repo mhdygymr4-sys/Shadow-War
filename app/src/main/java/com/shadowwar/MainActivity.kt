@@ -20,11 +20,11 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
-    private val bg = Color.rgb(5, 9, 8)
-    private val panel = Color.rgb(13, 23, 18)
-    private val green = Color.rgb(73, 255, 139)
-    private val muted = Color.rgb(145, 169, 153)
-    private val white = Color.rgb(235, 245, 238)
+    private val bg = Color.rgb(7, 11, 18)
+    private val panel = Color.rgb(17, 25, 37)
+    private val green = Color.rgb(113, 190, 235)
+    private val muted = Color.rgb(133, 153, 177)
+    private val white = Color.rgb(235, 243, 252)
 
     private lateinit var status: TextView
     private lateinit var network: TextView
@@ -142,95 +142,117 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+        fun shape(color: Int, stroke: Int = Color.TRANSPARENT) = android.graphics.drawable.GradientDrawable().apply {
+            setColor(color); cornerRadius = dp(14).toFloat()
+            if (stroke != Color.TRANSPARENT) setStroke(dp(1), stroke)
+        }
+        fun txt(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+            text = value; textSize = size; setTextColor(color); gravity = Gravity.CENTER_VERTICAL
+            if (bold) typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        }
+        fun card(title: String, content: View) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = shape(panel, Color.rgb(43, 61, 82))
+            addView(txt(title, 10f, green, true))
+            addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(22, 12, 22, 12)
-            setBackgroundColor(bg)
+            orientation = LinearLayout.VERTICAL; setPadding(dp(17), dp(9), dp(17), dp(9)); setBackgroundColor(bg)
         }
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        header.addView(txt("SHADOW WAR", 23f, white, true))
+        header.addView(txt("   /   LOCAL GAME NETWORK ENGINE", 9f, muted))
+        status = txt("●  SYSTEM READY", 10f, green, true).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        header.addView(status, LinearLayout.LayoutParams(0, dp(36), 1f))
+        root.addView(header, LinearLayout.LayoutParams(-1, dp(38)))
 
-        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val brand = TextView(this).apply {
-            text = "SHADOW WAR"
-            textSize = 25f
-            setTextColor(green)
-            typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
-        }
-        header.addView(brand)
-        header.addView(TextView(this).apply {
-            text = "   /   LOCAL GAME NETWORK LAB"
-            textSize = 10f
-            setTextColor(muted)
-        })
-        status = TextView(this).apply {
-            text = "SYSTEM READY"
-            textSize = 11f
-            setTextColor(green)
-            gravity = Gravity.END
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        header.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
-        root.addView(header)
-
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 12, 0, 0)
-        }
-
-        val left = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 12, 0)
-        }
-        left.addView(section("TARGET GAME"))
+        val stage = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(7), 0, dp(7)) }
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, dp(9), 0) }
+        left.addView(txt("TARGET APPLICATION", 10f, green, true))
         gamePicker = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, games.map { it.name })
+            background = shape(Color.rgb(23, 34, 49), Color.rgb(55, 78, 103)); setPadding(dp(7), 0, dp(7), 0)
         }
-        left.addView(gamePicker, LinearLayout.LayoutParams(-1, 46))
-        left.addView(section("LIVE NETWORK SNAPSHOT"))
-        network = bodyText("Reading active network…")
-        left.addView(panel(network), LinearLayout.LayoutParams(-1, 0, 1f))
-        val radar = RadarView()
-        left.addView(radar, LinearLayout.LayoutParams(-1, 0, 1.15f).apply { topMargin = 10 })
+        left.addView(gamePicker, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(5); bottomMargin = dp(8) })
+        network = txt("Reading active network…", 11f, white).apply { gravity = Gravity.TOP; setPadding(dp(9), dp(8), dp(9), dp(8)) }
+        left.addView(card("LIVE NETWORK SNAPSHOT", network), LinearLayout.LayoutParams(-1, 0, 1f))
+        stage.addView(left, LinearLayout.LayoutParams(0, -1, 0.88f))
 
-        body.addView(left, LinearLayout.LayoutParams(0, -1, 0.92f))
+        val center = FrameLayout(this).apply { background = shape(Color.rgb(9, 16, 27), Color.rgb(43, 67, 94)) }
+        val earth = object : View(this@MainActivity) {
+            private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat() }
+            private var phase = 0f
+            private val tick = object : Runnable { override fun run() { phase += .035f; if (phase > 6.283f) phase = 0f; invalidate(); postDelayed(this, 55L) } }
+            override fun onAttachedToWindow() { super.onAttachedToWindow(); post(tick) }
+            override fun onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow() }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val cx = width / 2f; val cy = height / 2f + dp(8); val r = minOf(width, height) * .275f
+                fill.shader = android.graphics.RadialGradient(cx, cy, r * 1.7f,
+                    intArrayOf(Color.argb(65, 69, 157, 224), Color.TRANSPARENT), null, android.graphics.Shader.TileMode.CLAMP)
+                canvas.drawCircle(cx, cy, r * 1.7f, fill); fill.shader = null
+                fill.color = Color.rgb(20, 66, 105); canvas.drawCircle(cx, cy, r, fill)
+                stroke.color = Color.rgb(90, 163, 205); canvas.drawCircle(cx, cy, r, stroke)
+                val land = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(105, 166, 183) }
+                val continents = Path().apply {
+                    moveTo(cx-r*.72f, cy-r*.22f); lineTo(cx-r*.48f, cy-r*.53f); lineTo(cx-r*.12f, cy-r*.43f)
+                    lineTo(cx+r*.02f, cy-r*.15f); lineTo(cx-r*.18f, cy+r*.03f); lineTo(cx-r*.31f, cy+r*.45f)
+                    lineTo(cx-r*.54f, cy+r*.26f); close()
+                    moveTo(cx+r*.18f, cy-r*.48f); lineTo(cx+r*.58f, cy-r*.32f); lineTo(cx+r*.68f, cy+r*.03f)
+                    lineTo(cx+r*.42f, cy+r*.28f); lineTo(cx+r*.22f, cy+r*.12f); lineTo(cx+r*.09f, cy-r*.12f); close()
+                }
+                canvas.save(); canvas.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }); canvas.drawPath(continents, land)
+                canvas.save(); canvas.rotate((phase * 57.2958f) % 360f, cx, cy)
+                canvas.drawOval(cx-r*.38f, cy-r, cx+r*.38f, cy+r, stroke); canvas.restore()
+                stroke.color = Color.argb(190, 178, 224, 255)
+                val scanY = cy + kotlin.math.sin(phase.toDouble()).toFloat() * r * .78f
+                canvas.drawLine(cx-r, scanY, cx+r, scanY, stroke); canvas.restore()
+                stroke.color = Color.argb(105, 104, 183, 235)
+                canvas.drawOval(cx-r*1.35f, cy-r*.48f, cx+r*1.35f, cy+r*.48f, stroke)
+                canvas.save(); canvas.rotate(-28f, cx, cy)
+                canvas.drawOval(cx-r*1.35f, cy-r*.48f, cx+r*1.35f, cy+r*.48f, stroke); canvas.restore()
+            }
+        }
+        center.addView(earth, FrameLayout.LayoutParams(-1, -1))
+        val centerTitle = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            addView(txt("GLOBAL NETWORK VIEW", 10f, green, true).apply { gravity = Gravity.CENTER })
+            addView(txt("LOCAL ROUTE  •  LIVE SCAN", 9f, muted).apply { gravity = Gravity.CENTER })
+        }
+        center.addView(centerTitle, FrameLayout.LayoutParams(-1, dp(42), Gravity.TOP))
+        stage.addView(center, LinearLayout.LayoutParams(0, -1, 1.42f).apply { leftMargin = dp(2); rightMargin = dp(9) })
 
         val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val metricRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val dnsCard = metric("DNS BENCHMARK", "Not tested")
-        dns = dnsCard.second
-        val tcpCard = metric("TCP REACHABILITY", "Not tested")
-        tcp = tcpCard.second
-        metricRow.addView(dnsCard.first, LinearLayout.LayoutParams(0, 88, 1f))
-        metricRow.addView(tcpCard.first, LinearLayout.LayoutParams(0, 88, 1f).apply { leftMargin = 9 })
+        dns = txt("—", 17f, white, true); tcp = txt("—", 17f, white, true)
+        metricRow.addView(card("DNS RESPONSE", dns), LinearLayout.LayoutParams(0, dp(73), 1f))
+        metricRow.addView(card("TCP CONNECT", tcp), LinearLayout.LayoutParams(0, dp(73), 1f).apply { leftMargin = dp(7) })
         right.addView(metricRow)
-        right.addView(section("ENGINE REPORT"))
-        log = bodyText(
-            "READY  •  Diagnostics only\\n" +
-            "DNS benchmark: pending\\n" +
-            "TCP reachability: pending\\n" +
-            "Path MTU: not tested\\n" +
-            "Local VPN: implemented; awaiting start\\n" +
-            "Packet optimization: not active"
-        )
-        right.addView(panel(log), LinearLayout.LayoutParams(-1, 0, 1f))
+        log = txt("SESSION REPORT\nWaiting for analysis…\n\nPath MTU       —\nPacket loss    —\nJitter         —\nVPN status     STOPPED\n\nNo settings have been applied.", 10f, white)
+            .apply { gravity = Gravity.TOP; setPadding(dp(10), dp(8), dp(8), dp(7)) }
+        right.addView(card("PERFORMANCE & ENGINE REPORT", log), LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+        stage.addView(right, LinearLayout.LayoutParams(0, -1, 1.02f))
+        root.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val footer = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        footer.addView(txt("NETWORK MONITOR   •   DNS ENGINE   •   MTU ANALYSIS   •   SESSION DATA", 9f, muted),
+            LinearLayout.LayoutParams(0, dp(47), 1f))
         startButton = Button(this).apply {
-            text = "START  •  ANALYZE NETWORK"
-            setTextColor(Color.BLACK)
-            setBackgroundColor(green)
-            setOnClickListener { runTests() }
+            text = "START ENGINE"; isAllCaps = false; textSize = 12f; setTextColor(Color.rgb(7, 15, 24))
+            background = shape(Color.rgb(125, 202, 244)); setOnClickListener { runTests() }
         }
-        right.addView(startButton, LinearLayout.LayoutParams(-1, 50).apply { topMargin = 9 })
+        footer.addView(startButton, LinearLayout.LayoutParams(dp(145), dp(42)).apply { leftMargin = dp(7) })
         enterButton = Button(this).apply {
-            text = "ENTER SELECTED GAME"
-            setTextColor(white)
-            setBackgroundColor(Color.rgb(27, 45, 35))
-            isEnabled = false
-            alpha = 0.45f
+            text = "ENTER GAME"; isAllCaps = false; textSize = 12f; setTextColor(white)
+            background = shape(Color.rgb(35, 51, 70), Color.rgb(77, 111, 145)); isEnabled = false; alpha = .45f
             setOnClickListener { launchSelectedGame() }
         }
-        right.addView(enterButton, LinearLayout.LayoutParams(-1, 46).apply { topMargin = 7 })
-        body.addView(right, LinearLayout.LayoutParams(0, -1, 1.35f))
-
-        root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+        footer.addView(enterButton, LinearLayout.LayoutParams(dp(132), dp(42)).apply { leftMargin = dp(7) })
+        root.addView(footer, LinearLayout.LayoutParams(-1, dp(48)))
         setContentView(root)
     }
 

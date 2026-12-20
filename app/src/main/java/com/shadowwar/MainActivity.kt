@@ -8,6 +8,10 @@ import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.net.*
+import android.net.VpnService
+import android.os.Build
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.view.*
 import android.view.animation.*
 import android.widget.*
@@ -36,6 +40,44 @@ class MainActivity : Activity() {
     private lateinit var radar: Radar
     private lateinit var start: Button
     private lateinit var launch: Button
+    private var engineActive = false
+    private var receiverRegistered = false
+    private var bestDnsIp = "1.1.1.1"
+    private val vpnRequestCode = 7102
+
+    private val engineReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val value = intent?.getStringExtra(VpnEngineService.EXTRA_STATE) ?: return
+            when {
+                value == "ACTIVE" -> {
+                    engineActive = true
+                    state.text = "ENGINE ACTIVE / DIRECT"
+                    start.text = "STOP ENGINE"
+                    launch.isEnabled = selected() != null
+                    addLog("VPN engine started successfully.")
+                    addLog("Selected package: ${selected()?.pkg}")
+                }
+                value == "STARTING" -> {
+                    state.text = "STARTING REAL VPN ENGINE..."
+                    launch.isEnabled = false
+                }
+                value.startsWith("ERROR") -> {
+                    engineActive = false
+                    state.text = value
+                    start.text = "RETRY ENGINE"
+                    launch.isEnabled = false
+                    addLog(value)
+                }
+                value == "STOPPED" -> {
+                    engineActive = false
+                    state.text = "ENGINE STOPPED"
+                    start.text = "START ADAPTIVE SCAN"
+                    launch.isEnabled = false
+                    addLog("VPN engine stopped.")
+                }
+            }
+        }
+    }
 
     private fun d(n: Int) = (n * resources.displayMetrics.density).toInt()
 
@@ -66,6 +108,14 @@ class MainActivity : Activity() {
         createUi()
         scanApps()
         showNetwork()
+        val filter = IntentFilter(VpnEngineService.ACTION_STATE)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(engineReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(engineReceiver, filter)
+        }
+        receiverRegistered = true
     }
 
     private fun createUi() {
@@ -124,7 +174,7 @@ class MainActivity : Activity() {
             text = "START ADAPTIVE SCAN"
             setTextColor(Color.BLACK)
             setBackgroundColor(GREEN)
-            setOnClickListener { runDiagnostics() }
+            setOnClickListener { if (engineActive) stopEngine() else runDiagnostics() }
         }
         right.addView(start, LinearLayout.LayoutParams(-1, d(48)))
 
@@ -145,18 +195,27 @@ class MainActivity : Activity() {
     }
 
     private fun scanApps() {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        apps = packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-            .mapNotNull {
-                val p = it.activityInfo?.packageName ?: return@mapNotNull null
-                if (p == packageName) return@mapNotNull null
-                Game(it.loadLabel(packageManager).toString(), p)
-            }.distinctBy { it.pkg }.sortedBy { it.name.lowercase() }
+        apps = packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
+            .asSequence()
+            .filter { it.packageName != packageName }
+            .map {
+                val label = try {
+                    packageManager.getApplicationLabel(it).toString()
+                } catch (_: Exception) {
+                    it.packageName
+                }
+                Game(label, it.packageName)
+            }
+            .distinctBy { it.pkg }
+            .sortedBy { it.name.lowercase() }
+            .toList()
 
         spinner.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item, apps.map { it.name }
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            apps.map { "${it.name}  •  ${it.pkg}" }
         )
-        addLog("${apps.size} launchable apps detected.")
+        addLog("${apps.size} installed applications detected.")
     }
 
     private fun selected() = apps.getOrNull(spinner.selectedItemPosition)
@@ -195,20 +254,69 @@ class MainActivity : Activity() {
             val tcpResult = tcpTest()
             runOnUiThread {
                 val best = results.filter { it.ms != null }.minByOrNull { it.ms!! }
+                bestDnsIp = best?.ip ?: "1.1.1.1"
                 dns.text = best?.let { "${it.name}\n${it.ms} ms  •  ${it.ip}" }
-                    ?: "No resolver response"
+                    ?: "No resolver response; using fallback DNS"
                 tcp.text = tcpResult
-                state.text = if (best != null) "ANALYSIS COMPLETE" else "PARTIAL RESULTS"
                 radar.scanning = false
                 radar.invalidate()
                 start.isEnabled = true
-                launch.isEnabled = selected() != null
-                addLog(best?.let { "Fastest DNS response: ${it.name}" } ?: "DNS tests failed.")
-                addLog("TCP: $tcpResult")
-                addLog("No device-wide settings were changed.")
+                addLog(best?.let { "Best measured DNS response: ${it.name}" } ?: "DNS tests failed.")
+                addLog("TCP baseline: $tcpResult")
+                addLog("Tunnel MTU uses safe baseline 1280; path-MTU probing is not enabled yet.")
                 addLog("Selected: ${selected()?.name ?: "None"}")
+                if (selected() != null) requestVpnPermission()
+                else state.text = "SELECT AN APPLICATION"
             }
         }
+    }
+
+    private fun requestVpnPermission() {
+        val permissionIntent = VpnService.prepare(this)
+        if (permissionIntent != null) {
+            startActivityForResult(permissionIntent, vpnRequestCode)
+        } else {
+            startSelectedEngine()
+        }
+    }
+
+    @Deprecated("Android VPN consent callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == vpnRequestCode) {
+            if (resultCode == RESULT_OK) startSelectedEngine()
+            else {
+                state.text = "VPN PERMISSION DENIED"
+                addLog("VPN permission was not granted.")
+            }
+        }
+    }
+
+    private fun startSelectedEngine() {
+        val app = selected() ?: return
+        val intent = Intent(this, VpnEngineService::class.java).apply {
+            putExtra(VpnEngineService.EXTRA_PACKAGE, app.pkg)
+            putExtra(VpnEngineService.EXTRA_DNS, bestDnsIp)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+            else startService(intent)
+            state.text = "STARTING ENGINE..."
+            start.isEnabled = false
+        } catch (e: Exception) {
+            state.text = "ENGINE START FAILED"
+            addLog("Start error: ${e.message}")
+            start.isEnabled = true
+        }
+    }
+
+    private fun stopEngine() {
+        stopService(Intent(this, VpnEngineService::class.java))
+        engineActive = false
+        launch.isEnabled = false
+        start.text = "START ADAPTIVE SCAN"
+        start.isEnabled = true
+        state.text = "STOPPING ENGINE..."
     }
 
     private fun dnsTests(): List<Result> {
@@ -286,6 +394,9 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         executor.shutdownNow()
+        if (receiverRegistered) {
+            try { unregisterReceiver(engineReceiver) } catch (_: Exception) {}
+        }
         super.onDestroy()
     }
 }

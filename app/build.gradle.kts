@@ -27,5 +27,5 @@ android {
 
 
 dependencies {
-    implementation("com.github.singbox-android:libbox:1.14.9")
+    implementation(files("libs/libbox-1.14.9.aar"))
 }

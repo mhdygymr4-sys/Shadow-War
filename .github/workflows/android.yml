@@ -54,6 +54,15 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
+      - name: Download verified libbox AAR
+        shell: bash
+        run: |
+          mkdir -p app/libs
+          curl -fL --retry 3 \
+            https://github.com/singbox-android/libbox/releases/download/1.14.9/libbox.aar \
+            -o app/libs/libbox-1.14.9.aar
+          echo "762fc56f5be9664cdd7783ce9296d2452c74d4cb3619f93abf3801f4b091dbac  app/libs/libbox-1.14.9.aar" | sha256sum -c -
+
       - name: Build APK
         run: gradle --no-daemon --stacktrace assembleDebug
 

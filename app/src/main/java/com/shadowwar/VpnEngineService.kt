@@ -19,6 +19,9 @@ import io.nekohasekai.libbox.*
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.Collections
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 
 private class LibboxStrings(private val values: List<String>) : StringIterator {
     private var position = 0
@@ -47,6 +50,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val TAG = "ShadowWarEngine"
     }
 
+    @Volatile private var startupStage = "Service startup"
     private var commandServer: CommandServer? = null
     private var tunnel: ParcelFileDescriptor? = null
     private var selectedPackage = ""
@@ -76,18 +80,28 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification("Starting engine…"))
+        try {
+            startupStage = "startForeground"
+            startForeground(NOTIFICATION_ID, buildNotification("Starting engine…"))
+        } catch (t: Throwable) {
+            recordFailure("startForeground", t)
+            publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         publish("STARTING")
 
         Thread({
             try {
+                startupStage = "Libbox startup"
                 startEngine()
                 publish("ACTIVE")
                 updateNotification("Engine active • $selectedPackage")
-            } catch (e: Exception) {
-                Log.e(TAG, "Engine start failed", e)
-                publish("ERROR: ${e.message ?: "Engine startup failed"}")
+            } catch (t: Throwable) {
+                recordFailure(startupStage, t)
                 stopEngine()
+                publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
             }
         }, "ShadowWar-Engine").start()
 
@@ -95,6 +109,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun startEngine() {
+        startupStage = "Libbox.touch"
         Libbox.touch()
 
         val setup = SetupOptions().apply {
@@ -107,6 +122,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             oomKillerEnabled = false
         }
 
+        startupStage = "Libbox.setup"
         Libbox.setup(setup)
 
         val config = """
@@ -157,11 +173,15 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         """.trimIndent()
 
+        startupStage = "Libbox.checkConfig"
         Libbox.checkConfig(config)
 
+        startupStage = "Libbox.newCommandServer"
         val server = Libbox.newCommandServer(this, this)
         commandServer = server
+        startupStage = "CommandServer.start"
         server.start()
+        startupStage = "CommandServer.startOrReloadService"
         server.startOrReloadService(config, OverrideOptions())
 
         registerNetworkMonitor()
@@ -418,6 +438,20 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
     override fun writeDebugMessage(message: String) {
         Log.d(TAG, message)
+    }
+
+    private fun recordFailure(stage: String, error: Throwable) {
+        val writer = StringWriter()
+        error.printStackTrace(PrintWriter(writer))
+        val report = "STAGE: $stage\\nTYPE: ${error.javaClass.name}\\n${writer}\\n"
+
+        Log.e(TAG, report, error)
+
+        try {
+            File(filesDir, "engine-crash.txt").appendText(report)
+        } catch (writeError: Throwable) {
+            Log.e(TAG, "Could not save engine crash report", writeError)
+        }
     }
 
     private fun stopEngine() {

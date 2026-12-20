@@ -368,14 +368,10 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         destinationAddress: String,
         destinationPort: Int
     ): ConnectionOwner {
-        return try {
-            Libbox.findConnectionOwner(
-                ipProtocol, sourceAddress, sourcePort,
-                destinationAddress, destinationPort
-            )
-        } catch (_: Exception) {
-            ConnectionOwner()
-        }
+        // Disabled temporarily: Android 15 SELinux denies /proc/net/tcp access.
+        // Per-app VPN filtering is handled independently by addAllowedApplication.
+        Log.d(TAG, "Connection-owner lookup skipped")
+        return ConnectionOwner()
     }
 
     override fun readWIFIState(): WIFIState = Libbox.newWIFIState("", "")

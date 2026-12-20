@@ -361,7 +361,12 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                             ) != true
                         )
                         val addresses = item.interfaceAddresses.mapNotNull {
-                            val host = it.address?.hostAddress ?: return@mapNotNull null
+                            val rawHost = it.address?.hostAddress
+                                ?: return@mapNotNull null
+
+                            // Remove IPv6 zone identifiers (for example %rmnet_data0).
+                            // Keep the original IP address and prefix length unchanged.
+                            val host = rawHost.substringBefore('%')
                             "$host/${it.networkPrefixLength}"
                         }
                         setAddresses(LibboxStrings(addresses))

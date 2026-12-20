@@ -22,6 +22,7 @@ import java.util.Collections
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import org.json.JSONObject
 
 private class LibboxStrings(private val values: List<String>) : StringIterator {
     private var position = 0
@@ -48,6 +49,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val CHANNEL = "shadowwar_engine"
         private const val NOTIFICATION_ID = 7101
         private const val TAG = "ShadowWarEngine"
+        @Volatile private var libboxInitialized = false
     }
 
     @Volatile private var startupStage = "Service startup"
@@ -108,22 +110,54 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         return START_NOT_STICKY
     }
 
-    private fun startEngine() {
-        startupStage = "Libbox.touch"
-        Libbox.touch()
+    private fun markStage(stage: String) {
+        startupStage = stage
+        try {
+            File(filesDir, "engine-stage.txt").writeText("$stage
+")
+        } catch (_: Throwable) {}
+        Log.i(TAG, "ENGINE_STAGE=$stage")
+    }
 
-        val setup = SetupOptions().apply {
-            basePath = filesDir.absolutePath
-            workingPath = filesDir.absolutePath
-            tempPath = cacheDir.absolutePath
-            fixAndroidStack = true
-            appVersion = "1"
-            appMarketingVersion = "1.0.0"
-            oomKillerEnabled = false
+    private fun setupLibboxOnce() {
+        synchronized(VpnEngineService::class.java) {
+            if (libboxInitialized) return
+
+            val workDir = getExternalFilesDir(null) ?: filesDir
+            workDir.mkdirs()
+
+            markStage("Libbox.setup")
+            val setup = SetupOptions().apply {
+                basePath = filesDir.absolutePath
+                workingPath = workDir.absolutePath
+                tempPath = cacheDir.absolutePath
+                fixAndroidStack = true
+                commandServerListenPort = 0
+                commandServerSecret = ""
+                logMaxLines = 3000
+                debug = false
+                crashReportSource = "ShadowWar"
+                appVersion = "1"
+                appMarketingVersion = "1.0.0"
+                oomKillerEnabled = false
+                powerReportEnabled = false
+                platformMetadata = JSONObject().apply {
+                    put("os", "Android ${Build.VERSION.RELEASE}")
+                    put("sdk", Build.VERSION.SDK_INT)
+                    put("manufacturer", Build.MANUFACTURER)
+                    put("model", Build.MODEL)
+                }.toString()
+            }
+
+            Libbox.setup(setup)
+            libboxInitialized = true
+            markStage("Libbox.setup.complete")
         }
+    }
 
-        startupStage = "Libbox.setup"
-        Libbox.setup(setup)
+    private fun startEngine() {
+        markStage("Engine initialization")
+        setupLibboxOnce()
 
         val config = """
         {
@@ -173,18 +207,23 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         """.trimIndent()
 
-        startupStage = "Libbox.checkConfig"
+        markStage("Libbox.checkConfig")
         Libbox.checkConfig(config)
 
-        startupStage = "Libbox.newCommandServer"
+        markStage("Libbox.newCommandServer")
         val server = Libbox.newCommandServer(this, this)
         commandServer = server
-        startupStage = "CommandServer.start"
+
+        markStage("CommandServer.start")
         server.start()
-        startupStage = "CommandServer.startOrReloadService"
+
+        markStage("CommandServer.startOrReloadService")
         server.startOrReloadService(config, OverrideOptions())
 
+        markStage("Network monitor registration")
         registerNetworkMonitor()
+
+        markStage("Engine ready")
     }
 
     private fun registerNetworkMonitor() {
@@ -213,6 +252,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun openTun(options: TunOptions): Int {
+        markStage("openTun.enter")
         tunnel?.close()
         val builder = Builder()
             .setSession("Shadow War")

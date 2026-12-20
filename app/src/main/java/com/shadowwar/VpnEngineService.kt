@@ -17,6 +17,7 @@ import android.os.Process
 import android.util.Log
 import io.nekohasekai.libbox.*
 import java.net.InetAddress
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.io.File
@@ -53,11 +54,13 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     @Volatile private var startupStage = "Service startup"
+    @Volatile private var engineStarting = false
     private var commandServer: CommandServer? = null
     private var tunnel: ParcelFileDescriptor? = null
     private var selectedPackage = ""
     private var dnsAddress = "1.1.1.1"
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var underlyingNetwork: Network? = null
     private val connectivity by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     }
@@ -73,20 +76,35 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             return START_NOT_STICKY
         }
 
+        if (engineStarting || commandServer != null) {
+            Log.w(TAG, "Ignoring duplicate engine start request")
+            publish(if (engineStarting) "STARTING" else "ENGINE_STARTED")
+            return START_NOT_STICKY
+        }
+
         selectedPackage = intent?.getStringExtra(EXTRA_PACKAGE).orEmpty()
         dnsAddress = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
-
         if (selectedPackage.isBlank()) {
             publish("ERROR: No application selected")
             stopSelf()
             return START_NOT_STICKY
         }
 
+        // Capture a validated physical underlay before establishing this VPN.
+        underlyingNetwork = findPhysicalNetwork()
+        Log.i(
+            TAG,
+            "Physical underlay=${underlyingNetwork}, " +
+                "ipv6=${hasUsableIPv6()}, mtu=${reportedUnderlayMtu()}"
+        )
+        engineStarting = true
+
         try {
             startupStage = "startForeground"
             startForeground(NOTIFICATION_ID, buildNotification("Starting engine…"))
         } catch (t: Throwable) {
             recordFailure("startForeground", t)
+            engineStarting = false
             publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
             stopSelf()
             return START_NOT_STICKY
@@ -98,9 +116,11 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             try {
                 startupStage = "Libbox startup"
                 startEngine()
-                publish("ACTIVE")
+                engineStarting = false
+                publish("ENGINE_STARTED")
                 updateNotification("Engine active • $selectedPackage")
             } catch (t: Throwable) {
+                engineStarting = false
                 recordFailure(startupStage, t)
                 stopEngine()
                 publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
@@ -108,6 +128,83 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }, "ShadowWar-Engine").start()
 
         return START_NOT_STICKY
+    }
+
+    private fun isPhysicalInternet(network: Network?): Boolean {
+        if (network == null) return false
+        val caps = try { connectivity.getNetworkCapabilities(network) } catch (_: Exception) { null }
+            ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN).not() &&
+            (
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            )
+    }
+
+    private fun findPhysicalNetwork(): Network? {
+        val active = connectivity.activeNetwork
+        if (isPhysicalInternet(active)) return active
+
+        return try {
+            connectivity.allNetworks
+                .filter { isPhysicalInternet(it) }
+                .sortedByDescending { network ->
+                    connectivity.getNetworkCapabilities(network)
+                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                }
+                .firstOrNull()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enumerate physical networks", e)
+            null
+        }
+    }
+
+    private fun underlayLinkProperties() =
+        underlyingNetwork?.let {
+            try { connectivity.getLinkProperties(it) } catch (_: Exception) { null }
+        }
+
+    private fun reportedUnderlayMtu(): Int {
+        val fromLinkProperties = underlayLinkProperties()?.mtu ?: 0
+        if (fromLinkProperties in 576..9000) return fromLinkProperties
+
+        val name = underlayLinkProperties()?.interfaceName.orEmpty()
+        return try {
+            AndroidNetworkInterface.getByName(name)?.mtu
+                ?.takeIf { it in 576..9000 } ?: 1280
+        } catch (_: Exception) {
+            1280
+        }
+    }
+
+    private fun hasUsableIPv6(): Boolean {
+        val properties = underlayLinkProperties() ?: return false
+        if (reportedUnderlayMtu() < 1280) return false
+
+        val hasAddress = properties.linkAddresses.any { linkAddress ->
+            val address = linkAddress.address
+            address is Inet6Address &&
+                !address.isLinkLocalAddress &&
+                !address.isLoopbackAddress &&
+                !address.isAnyLocalAddress
+        }
+        val hasDefaultRoute = properties.routes.any { route ->
+            route.isDefaultRoute && route.destination.address is Inet6Address
+        }
+        return hasAddress && hasDefaultRoute
+    }
+
+    // Without raw ICMP/path-MTU feedback, do not raise MTU speculatively.
+    // Use the conservative 1280-byte ceiling, capped by a smaller reported link MTU.
+    private fun recommendedTunnelMtu(): Int {
+        val reported = reportedUnderlayMtu()
+        return if (reported < 1280 && !hasUsableIPv6()) {
+            reported.coerceIn(576, 1280)
+        } else {
+            1280
+        }
     }
 
     private fun markStage(stage: String) {
@@ -158,6 +255,14 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         markStage("Engine initialization")
         setupLibboxOnce()
 
+        val mtu = recommendedTunnelMtu()
+        val ipv6Enabled = hasUsableIPv6()
+        val tunAddresses = if (ipv6Enabled) {
+            """["172.19.0.1/30", "fdfe:dcba:9876::1/126"]"""
+        } else {
+            """["172.19.0.1/30"]"""
+        }
+
         val config = """
         {
           "log": {
@@ -180,11 +285,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
               "type": "tun",
               "tag": "shadow-tun",
               "interface_name": "shadowwar0",
-              "address": [
-                "172.19.0.1/30",
-                "fdfe:dcba:9876::1/126"
-              ],
-              "mtu": 1280,
+              "address": $tunAddresses,
+              "mtu": $mtu,
               "auto_route": true,
               "strict_route": false,
               "stack": "mixed",
@@ -206,6 +308,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         """.trimIndent()
 
+        Log.i(TAG, "Applying tunnel MTU=$mtu, IPv6=$ipv6Enabled, DNS=$dnsAddress")
         markStage("Libbox.checkConfig")
         Libbox.checkConfig(config)
 
@@ -229,6 +332,14 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (isPhysicalInternet(network)) {
+                    underlyingNetwork = network
+                    Log.i(
+                        TAG,
+                        "Physical network available: ${underlayLinkProperties()?.interfaceName}, " +
+                            "mtu=${reportedUnderlayMtu()}, ipv6=${hasUsableIPv6()}"
+                    )
+                }
                 try {
                     commandServer?.resetNetwork()
                 } catch (e: Exception) {
@@ -237,6 +348,10 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             override fun onLost(network: Network) {
+                if (network == underlyingNetwork) {
+                    underlyingNetwork = findPhysicalNetwork()
+                    Log.w(TAG, "Physical network changed; new underlay=$underlyingNetwork")
+                }
                 try {
                     commandServer?.resetNetwork()
                 } catch (_: Exception) {}
@@ -255,7 +370,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         tunnel?.close()
         val builder = Builder()
             .setSession("Shadow War")
-            .setMtu(options.getMTU().coerceIn(576, 9000))
+            .setMtu(options.getMTU().coerceIn(576, 1500))
             .setBlocking(false)
 
         var addressCount = 0
@@ -308,6 +423,9 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             throw IllegalStateException("Engine did not provide an allowed application")
         }
 
+        // This service does not bind protected sockets to a specific Network.
+        // Android therefore uses the system default underlay; do not call
+        // setUnderlyingNetworks() before the VPN is established.
         val descriptor = builder.establish()
             ?: throw IllegalStateException("Android could not establish VPN interface")
 
@@ -324,9 +442,11 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
-        val active = connectivity.activeNetwork
+        // Never use activeNetwork here: after VPN establishment it may be tun0.
+        val active = underlyingNetwork
         val caps = active?.let { connectivity.getNetworkCapabilities(it) }
         val props = active?.let { connectivity.getLinkProperties(it) }
+        val physicalName = props?.interfaceName.orEmpty()
 
         val type = when {
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
@@ -341,7 +461,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         val dns = props?.dnsServers?.mapNotNull { it.hostAddress } ?: emptyList()
         val gateways = props?.routes
             ?.filter { it.isDefaultRoute }
-            ?.mapNotNull { it.gateway?.hostAddress }
+            ?.mapNotNull { it.gateway?.hostAddress?.substringBefore('%') }
             ?: emptyList()
 
         val interfaces = try {
@@ -349,55 +469,61 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             if (enumeration == null) emptyList()
             else Collections.list(enumeration).mapNotNull { item ->
                 try {
+                    val isPhysical = physicalName.isNotBlank() &&
+                        item.name == physicalName
+
                     io.nekohasekai.libbox.NetworkInterface().apply {
                         setName(item.name)
                         setIndex(item.index)
                         setMTU(item.mtu.coerceAtLeast(0))
-                        setType(type)
+                        setType(if (isPhysical) type else Libbox.InterfaceTypeOther)
                         setFlags(if (item.isUp) 1 else 0)
                         setMetered(
+                            isPhysical &&
                             caps?.hasCapability(
                                 NetworkCapabilities.NET_CAPABILITY_NOT_METERED
                             ) != true
                         )
+
                         val addresses = item.interfaceAddresses.mapNotNull {
                             val rawHost = it.address?.hostAddress
                                 ?: return@mapNotNull null
-
-                            // Remove IPv6 zone identifiers (for example %rmnet_data0).
-                            // Keep the original IP address and prefix length unchanged.
                             val host = rawHost.substringBefore('%')
                             "$host/${it.networkPrefixLength}"
                         }
+
                         setAddresses(LibboxStrings(addresses))
-                        setDNSServer(LibboxStrings(dns))
-                        setGateway(LibboxStrings(gateways))
+                        setDNSServer(LibboxStrings(if (isPhysical) dns else emptyList()))
+                        setGateway(LibboxStrings(if (isPhysical) gateways else emptyList()))
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Interface inspection failed", e)
                     null
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Network interface enumeration failed", e)
             emptyList()
         }
 
+        Log.i(TAG, "Physical interface=$physicalName, interfaces=${interfaces.size}")
         return LibboxInterfaces(interfaces)
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         try {
-            val props = connectivity.activeNetwork?.let {
-                connectivity.getLinkProperties(it)
-            }
+            val network = underlyingNetwork
+            val props = network?.let { connectivity.getLinkProperties(it) }
             val name = props?.interfaceName.orEmpty()
             val index = try {
                 AndroidNetworkInterface.getByName(name)?.index ?: 0
             } catch (_: Exception) { 0 }
+
             listener.updateDefaultInterface(name, index, false, false)
             listener.updateNetworkPath(name)
+            Log.i(TAG, "Default physical interface=$name index=$index")
         } catch (e: Exception) {
-            Log.w(TAG, "Initial network monitor update failed", e)
+            Log.w(TAG, "Initial physical network monitor update failed", e)
         }
     }
 
@@ -483,7 +609,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun recordFailure(stage: String, error: Throwable) {
         val writer = StringWriter()
         error.printStackTrace(PrintWriter(writer))
-        val report = "STAGE: $stage\\nTYPE: ${error.javaClass.name}\\n${writer}\\n"
+        val report = "STAGE: $stage\nTYPE: ${error.javaClass.name}\n${writer}\n"
 
         Log.e(TAG, report, error)
 
@@ -495,6 +621,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun stopEngine() {
+        engineStarting = false
         try {
             commandServer?.closeService()
         } catch (e: Exception) {
@@ -570,6 +697,12 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun updateNotification(message: String) {
         getSystemService(NotificationManager::class.java)
             .notify(NOTIFICATION_ID, buildNotification(message))
+    }
+
+    override fun onRevoke() {
+        Log.w(TAG, "VPN permission revoked by system/user")
+        stopEngine()
+        super.onRevoke()
     }
 
     override fun onDestroy() {

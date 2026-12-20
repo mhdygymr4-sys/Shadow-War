@@ -1,0 +1,26 @@
+Shadow War - reviewed source candidate
+
+Changes in this package
+- Locks the selected package from diagnostics through VPN start and game launch.
+- Handles ENGINE_STARTED consistently and avoids launching a different app than the one routed.
+- Validates DNS transaction ID, response bit, response code, question count, and answer count.
+- Tests DNS providers concurrently with bounded timeouts.
+- Keeps TCP measurements labeled as TCP connect baselines, not game ping.
+- Selects a non-VPN physical underlay where available and refreshes it on network changes.
+- Disables the IPv6 TUN address family unless the physical underlay has a non-link-local IPv6 address and IPv6 default route.
+- Removes the VpnService.setUnderlyingNetworks call made before establish(); protected sockets are not explicitly bound to a Network.
+- Uses a conservative MTU policy capped at 1280 unless the reported underlay MTU is lower and IPv6 is unavailable.
+- Prevents duplicate engine start intents and cleans up when VPN permission is revoked.
+- Fixes crash-report line breaks.
+
+Important limits
+- This is a direct local VPN (direct outbound), not a relay/proxy. It cannot choose a different ISP route or guarantee lower game ping.
+- Android without root does not allow this app to tune kernel queues, carrier QoS, or force packet priority/reordering. The app intentionally does not reorder game packets.
+- True path-MTU discovery is not implemented. A reported interface MTU is not proof of the end-to-end path MTU. The conservative policy avoids speculative MTU increases.
+- DNS and TCP tests are diagnostics, not COD server ping or proof of successful game traffic.
+- Build and on-device COD verification are still required. This environment did not have Android SDK/platform android.jar, so no Android Gradle build was verified here.
+
+Project targets
+- minSdk 28 (Android 9+)
+- ABI: arm64-v8a only
+- libbox: 1.14.9

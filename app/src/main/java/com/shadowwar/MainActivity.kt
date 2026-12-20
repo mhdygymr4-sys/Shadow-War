@@ -17,6 +17,7 @@ import android.view.animation.*
 import android.widget.*
 import java.net.*
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
 private const val BG = 0xFF050B08.toInt()
@@ -30,6 +31,7 @@ data class Result(val name: String, val ip: String, val ms: Long?)
 
 class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
+    private val dnsExecutor = Executors.newFixedThreadPool(4)
     private lateinit var apps: List<Game>
     private lateinit var spinner: Spinner
     private lateinit var state: TextView
@@ -43,19 +45,23 @@ class MainActivity : Activity() {
     private var engineActive = false
     private var receiverRegistered = false
     private var bestDnsIp = "1.1.1.1"
+    @Volatile private var pendingPackage = ""
+    @Volatile private var activePackage = ""
     private val vpnRequestCode = 7102
 
     private val engineReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val value = intent?.getStringExtra(VpnEngineService.EXTRA_STATE) ?: return
             when {
-                value == "ACTIVE" -> {
+                value == "ENGINE_STARTED" || value == "ACTIVE" -> {
                     engineActive = true
-                    state.text = "ENGINE ACTIVE / DIRECT"
+                    state.text = "VPN STARTED / TRAFFIC UNVERIFIED"
                     start.text = "STOP ENGINE"
-                    launch.isEnabled = selected() != null
-                    addLog("VPN engine started successfully.")
-                    addLog("Selected package: ${selected()?.pkg}")
+                    activePackage = pendingPackage
+                    spinner.isEnabled = false
+                    launch.isEnabled = activePackage.isNotBlank()
+                    addLog("VPN service started; game traffic is not yet verified.")
+                    addLog("Routed package: $activePackage")
                 }
                 value == "STARTING" -> {
                     state.text = "STARTING REAL VPN ENGINE..."
@@ -66,6 +72,9 @@ class MainActivity : Activity() {
                     state.text = value
                     start.text = "RETRY ENGINE"
                     launch.isEnabled = false
+                    spinner.isEnabled = true
+                    activePackage = ""
+                    pendingPackage = ""
                     addLog(value)
                 }
                 value == "STOPPED" -> {
@@ -73,6 +82,9 @@ class MainActivity : Activity() {
                     state.text = "ENGINE STOPPED"
                     start.text = "START ADAPTIVE SCAN"
                     launch.isEnabled = false
+                    spinner.isEnabled = true
+                    activePackage = ""
+                    pendingPackage = ""
                     addLog("VPN engine stopped.")
                 }
             }
@@ -242,12 +254,21 @@ class MainActivity : Activity() {
     }
 
     private fun runDiagnostics() {
+        val target = selected()
+        if (target == null) {
+            state.text = "SELECT AN APPLICATION"
+            return
+        }
+
+        pendingPackage = target.pkg
+        activePackage = ""
+        spinner.isEnabled = false
         start.isEnabled = false
         launch.isEnabled = false
-        state.text = "ANALYZING SELECTED APP…"
+        state.text = "ANALYZING ${target.name}…"
         radar.scanning = true
         radar.invalidate()
-        addLog("Starting current-network tests.")
+        addLog("Starting diagnostics for ${target.pkg}.")
 
         executor.execute {
             val results = dnsTests()
@@ -256,17 +277,21 @@ class MainActivity : Activity() {
                 val best = results.filter { it.ms != null }.minByOrNull { it.ms!! }
                 bestDnsIp = best?.ip ?: "1.1.1.1"
                 dns.text = best?.let { "${it.name}\n${it.ms} ms  •  ${it.ip}" }
-                    ?: "No resolver response; using fallback DNS"
+                    ?: "No valid DNS response; using Cloudflare fallback"
                 tcp.text = tcpResult
                 radar.scanning = false
                 radar.invalidate()
                 start.isEnabled = true
-                addLog(best?.let { "Best measured DNS response: ${it.name}" } ?: "DNS tests failed.")
-                addLog("TCP baseline: $tcpResult")
-                addLog("Tunnel MTU uses safe baseline 1280; path-MTU probing is not enabled yet.")
-                addLog("Selected: ${selected()?.name ?: "None"}")
-                if (selected() != null) requestVpnPermission()
-                else state.text = "SELECT AN APPLICATION"
+                addLog(best?.let { "Selected DNS: ${it.name} (${it.ms} ms average)" }
+                    ?: "DNS tests failed; using fallback 1.1.1.1.")
+                addLog("TCP connect baseline (not game ping): $tcpResult")
+                addLog("Tunnel MTU uses a conservative network-aware cap; true path-MTU probing is unavailable without a reliable probe endpoint.")
+                addLog("Locked app for this session: $pendingPackage")
+                if (pendingPackage.isNotBlank()) requestVpnPermission()
+                else {
+                    spinner.isEnabled = true
+                    state.text = "SELECT AN APPLICATION"
+                }
             }
         }
     }
@@ -287,15 +312,23 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) startSelectedEngine()
             else {
                 state.text = "VPN PERMISSION DENIED"
+                spinner.isEnabled = true
+                pendingPackage = ""
                 addLog("VPN permission was not granted.")
             }
         }
     }
 
     private fun startSelectedEngine() {
-        val app = selected() ?: return
+        val pkg = pendingPackage.ifBlank { selected()?.pkg.orEmpty() }
+        if (pkg.isBlank()) {
+            spinner.isEnabled = true
+            state.text = "SELECT AN APPLICATION"
+            return
+        }
+        pendingPackage = pkg
         val intent = Intent(this, VpnEngineService::class.java).apply {
-            putExtra(VpnEngineService.EXTRA_PACKAGE, app.pkg)
+            putExtra(VpnEngineService.EXTRA_PACKAGE, pkg)
             putExtra(VpnEngineService.EXTRA_DNS, bestDnsIp)
         }
         try {
@@ -303,8 +336,11 @@ class MainActivity : Activity() {
             else startService(intent)
             state.text = "STARTING ENGINE..."
             start.isEnabled = false
+            spinner.isEnabled = false
         } catch (e: Exception) {
             state.text = "ENGINE START FAILED"
+            spinner.isEnabled = true
+            pendingPackage = ""
             addLog("Start error: ${e.message}")
             start.isEnabled = true
         }
@@ -314,6 +350,9 @@ class MainActivity : Activity() {
         stopService(Intent(this, VpnEngineService::class.java))
         engineActive = false
         launch.isEnabled = false
+        spinner.isEnabled = true
+        activePackage = ""
+        pendingPackage = ""
         start.text = "START ADAPTIVE SCAN"
         start.isEnabled = true
         state.text = "STOPPING ENGINE..."
@@ -326,29 +365,60 @@ class MainActivity : Activity() {
             "Quad9" to "9.9.9.9",
             "AdGuard" to "94.140.14.14"
         )
-        return providers.map { (name, ip) ->
-            var best: Long? = null
-            repeat(2) {
-                try {
-                    val packetData = dnsQuery()
-                    DatagramSocket().use { socket ->
-                        socket.soTimeout = 1700
-                        val address = InetAddress.getByName(ip)
-                        val packet = DatagramPacket(packetData, packetData.size, address, 53)
-                        val begin = System.nanoTime()
-                        socket.send(packet)
-                        val data = ByteArray(512)
-                        val response = DatagramPacket(data, data.size)
-                        socket.receive(response)
-                        if (response.length >= 12) {
-                            val elapsed = (System.nanoTime() - begin) / 1_000_000
-                            best = best?.let { min(it, elapsed) } ?: elapsed
+
+        val futures = providers.map { (name, ip) ->
+            dnsExecutor.submit<Result> {
+                val samples = ArrayList<Long>()
+                repeat(2) {
+                    try {
+                        val query = dnsQuery()
+                        DatagramSocket().use { socket ->
+                            socket.soTimeout = 1200
+                            val server = InetAddress.getByName(ip)
+                            socket.connect(server, 53)
+                            val request = DatagramPacket(query, query.size, server, 53)
+                            val started = System.nanoTime()
+                            socket.send(request)
+
+                            val buffer = ByteArray(1500)
+                            val response = DatagramPacket(buffer, buffer.size)
+                            socket.receive(response)
+
+                            if (isValidDnsResponse(buffer, response.length)) {
+                                samples.add((System.nanoTime() - started) / 1_000_000)
+                            }
                         }
+                    } catch (_: Exception) {
                     }
-                } catch (_: Exception) {}
+                }
+                val average = if (samples.isEmpty()) null else samples.average().toLong()
+                Result(name, ip, average)
             }
-            Result(name, ip, best)
         }
+
+        return futures.mapIndexed { index, future ->
+            try {
+                future.get(2800, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                Result(providers[index].first, providers[index].second, null)
+            }
+        }
+    }
+
+    private fun isValidDnsResponse(data: ByteArray, length: Int): Boolean {
+        if (length < 12) return false
+        fun u16(offset: Int): Int =
+            ((data[offset].toInt() and 0xff) shl 8) or
+                (data[offset + 1].toInt() and 0xff)
+
+        val id = u16(0)
+        val flags = u16(2)
+        val questions = u16(4)
+        val answers = u16(6)
+        val isResponse = (flags and 0x8000) != 0
+        val responseCode = flags and 0x000f
+        return id == 0x5121 && isResponse && responseCode == 0 &&
+            questions >= 1 && answers >= 1
     }
 
     private fun dnsQuery(): ByteArray {
@@ -368,32 +438,40 @@ class MainActivity : Activity() {
         val targets = listOf("1.1.1.1", "8.8.8.8")
         return targets.mapNotNull { host ->
             try {
-                val samples = (1..2).map {
-                    Socket().use { socket ->
-                        val t = System.nanoTime()
-                        socket.connect(InetSocketAddress(host, 443), 2200)
-                        (System.nanoTime() - t) / 1_000_000
-                    }
+                Socket().use { socket ->
+                    val started = System.nanoTime()
+                    socket.connect(InetSocketAddress(host, 443), 1600)
+                    val elapsed = (System.nanoTime() - started) / 1_000_000
+                    "$host: $elapsed ms"
                 }
-                "$host: ${samples.minOrNull()} ms"
-            } catch (_: Exception) { null }
+            } catch (_: Exception) {
+                null
+            }
         }.joinToString("\n").ifBlank { "Connection failed" }
     }
 
     private fun launchGame() {
-        val app = selected() ?: return
-        val i = packageManager.getLaunchIntentForPackage(app.pkg)
-        if (i == null) {
-            addLog("Launch intent unavailable.")
-        } else {
-            try { startActivity(i) } catch (e: Exception) {
-                addLog("Launch error: ${e.message}")
-            }
+        val pkg = activePackage.ifBlank { pendingPackage }
+        if (pkg.isBlank()) {
+            addLog("No application is locked to the active session.")
+            return
+        }
+        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+        if (launchIntent == null) {
+            addLog("No launcher activity found for $pkg.")
+            return
+        }
+        try {
+            startActivity(launchIntent)
+            addLog("Launching selected app: $pkg")
+        } catch (e: Exception) {
+            addLog("Launch error for $pkg: ${e.message}")
         }
     }
 
     override fun onDestroy() {
         executor.shutdownNow()
+        dnsExecutor.shutdownNow()
         if (receiverRegistered) {
             try { unregisterReceiver(engineReceiver) } catch (_: Exception) {}
         }

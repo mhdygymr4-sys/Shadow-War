@@ -6,6 +6,9 @@ android {
     namespace = "com.shadowwar"
     compileSdk = 35
     defaultConfig {
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
         applicationId = "com.shadowwar"
         minSdk = 28
         targetSdk = 35
@@ -20,4 +23,9 @@ android {
     buildTypes {
         release { isMinifyEnabled = false }
     }
+}
+
+
+dependencies {
+    implementation("com.github.singbox-android:libbox:1.14.9")
 }

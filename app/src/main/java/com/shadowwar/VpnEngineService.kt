@@ -113,8 +113,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun markStage(stage: String) {
         startupStage = stage
         try {
-            File(filesDir, "engine-stage.txt").writeText("$stage
-")
+            File(filesDir, "engine-stage.txt").writeText("$stage\n")
         } catch (_: Throwable) {}
         Log.i(TAG, "ENGINE_STAGE=$stage")
     }

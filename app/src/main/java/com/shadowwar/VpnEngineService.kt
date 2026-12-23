@@ -47,6 +47,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         const val EXTRA_STATE = "state"
         const val ACTION_STOP = "com.shadowwar.STOP_ENGINE"
         const val EXTRA_DNS = "dns"
+        const val EXTRA_TUNNEL_MTU = "tunnel_mtu"
+        const val EXTRA_MTU_STATUS = "mtu_status"
         private const val CHANNEL = "shadowwar_engine"
         private const val NOTIFICATION_ID = 7101
         private const val TAG = "ShadowWarEngine"
@@ -58,6 +60,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private var commandServer: CommandServer? = null
     private var tunnel: ParcelFileDescriptor? = null
     @Volatile private var stopRequested = false
+    @Volatile private var appliedTunnelMtu = 0
+    @Volatile private var mtuProbeStatus = "MTU probe not run"
     private var dnsAddress = "1.1.1.1"
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var underlyingNetwork: Network? = null
@@ -255,8 +259,26 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         markStage("Engine initialization")
         setupLibboxOnce()
 
-        val mtu = recommendedTunnelMtu()
-        val ipv6Enabled = hasUsableIPv6()
+        val underlayMtu = reportedUnderlayMtu()
+        val probe = MtuProbe.findPathMtu(underlayMtu)
+        val fallbackMtu = recommendedTunnelMtu()
+
+        val ipv6Enabled =
+            hasUsableIPv6() && (probe.mtu ?: fallbackMtu) >= 1280
+
+        val mtu = when {
+            probe.mtu == null -> fallbackMtu
+            ipv6Enabled -> maxOf(1280, probe.mtu)
+            else -> probe.mtu
+        }
+
+        mtuProbeStatus = probe.detail
+        Log.i(
+            TAG,
+            "MTU decision: underlay=$underlayMtu, " +
+                "probe=${probe.mtu}, selected=$mtu, ipv6=$ipv6Enabled; " +
+                probe.detail
+        )
         val tunAddresses = if (ipv6Enabled) {
             """["172.19.0.1/30", "fdfe:dcba:9876::1/126"]"""
         } else {
@@ -365,10 +387,14 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun openTun(options: TunOptions): Int {
         markStage("openTun.enter")
         tunnel?.close()
+        val requestedMtu = options.getMTU().coerceIn(576, 1500)
         val builder = Builder()
             .setSession("Shadow War")
-            .setMtu(options.getMTU().coerceIn(576, 1500))
+            .setMtu(requestedMtu)
             .setBlocking(false)
+
+        appliedTunnelMtu = requestedMtu
+        Log.i(TAG, "Applying Android VPN Builder MTU=$requestedMtu")
 
         var addressCount = 0
 
@@ -415,6 +441,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             ?: throw IllegalStateException("Android could not establish VPN interface")
 
         tunnel = descriptor
+        Log.i(TAG, "Android VPN interface established; MTU=$requestedMtu")
         return descriptor.fd
     }
 
@@ -638,6 +665,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             Intent(ACTION_STATE)
                 .setPackage(packageName)
                 .putExtra(EXTRA_STATE, state)
+                .putExtra(EXTRA_TUNNEL_MTU, appliedTunnelMtu)
+                .putExtra(EXTRA_MTU_STATUS, mtuProbeStatus)
         )
     }
 

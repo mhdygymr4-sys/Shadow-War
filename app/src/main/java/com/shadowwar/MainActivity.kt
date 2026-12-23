@@ -15,6 +15,7 @@ import android.view.*
 import android.view.animation.*
 import android.widget.*
 import java.net.*
+import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -33,6 +34,9 @@ class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val dnsExecutor = Executors.newFixedThreadPool(4)
     private val monitorExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val routeExecutor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var routeCheckTask: ScheduledFuture<*>? = null
+    @Volatile private var previousTunCounters: Pair<Long, Long>? = null
     @Volatile private var monitorTask: ScheduledFuture<*>? = null
     private val monitorLock = Any()
     private val monitorSuccess = ArrayDeque<Boolean>()
@@ -60,8 +64,20 @@ class MainActivity : Activity() {
                     state.text = "VPN STARTED / TRAFFIC UNVERIFIED"
                     start.text = "STOP ENGINE"
                     start.isEnabled = true
+                    val appliedMtu =
+                        intent?.getIntExtra(VpnEngineService.EXTRA_TUNNEL_MTU, 0) ?: 0
+                    val mtuStatus =
+                        intent?.getStringExtra(VpnEngineService.EXTRA_MTU_STATUS).orEmpty()
+
+                    if (appliedMtu > 0) {
+                        mtu.text = "TUN MTU applied: $appliedMtu bytes\\n$mtuStatus"
+                        addLog("TUN MTU applied by Android VPN Builder: $appliedMtu")
+                        addLog(mtuStatus)
+                    }
+
                     addLog("VPN service started; all-device routing configured, traffic not yet verified.")
                     startNetworkMonitor()
+                    startVpnRouteVerification()
                 }
                 value == "STARTING" -> {
                     state.text = "STARTING REAL VPN ENGINE..."
@@ -73,6 +89,7 @@ class MainActivity : Activity() {
                     start.text = "RETRY ENGINE"
                     start.isEnabled = true
                     stopNetworkMonitor()
+                    stopVpnRouteVerification()
                     addLog(value)
                 }
                 value == "STOPPED" -> {
@@ -81,6 +98,7 @@ class MainActivity : Activity() {
                     start.text = "START ADAPTIVE SCAN"
                     start.isEnabled = true
                     stopNetworkMonitor()
+                    stopVpnRouteVerification()
                     monitor.text = "Monitor idle • start engine to measure"
                     addLog("VPN engine stopped.")
                 }
@@ -210,7 +228,7 @@ class MainActivity : Activity() {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Mobile"
                 else -> "Unknown"
             }
-            mtu.text = "Network: $type\nInterface MTU: ${lp?.mtu ?: "Unavailable"}"
+            mtu.text = "Underlay: $type\nPre-VPN interface MTU: ${lp?.mtu ?: "Unavailable"}"
         } catch (_: Exception) {
             mtu.text = "Network information unavailable"
         }
@@ -291,6 +309,120 @@ class MainActivity : Activity() {
     private fun stopNetworkMonitor() {
         monitorTask?.cancel(true)
         monitorTask = null
+    }
+
+    // Checks Android VPN default route and TUN byte counters.
+    // This does not prove end-to-end delivery to game servers.
+    private fun startVpnRouteVerification() {
+        routeCheckTask?.cancel(true)
+        previousTunCounters = null
+        state.text = "VPN STARTED / VERIFYING ROUTE"
+
+        routeCheckTask = routeExecutor.scheduleWithFixedDelay({
+            try {
+                val cm = getSystemService(
+                    Context.CONNECTIVITY_SERVICE
+                ) as ConnectivityManager
+
+                val active = cm.activeNetwork
+                val caps = active?.let { cm.getNetworkCapabilities(it) }
+                val props = active?.let { cm.getLinkProperties(it) }
+
+                val isVpn =
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+                val iface = props?.interfaceName.orEmpty()
+
+                val hasDefaultV4 = props?.routes?.any {
+                    it.isDefaultRoute &&
+                    it.destination.address is Inet4Address
+                } == true
+
+                val netIf = if (iface.isNotBlank())
+                    NetworkInterface.getByName(iface)
+                else null
+
+                val interfaceUp = netIf?.isUp == true
+
+                val rx = runCatching {
+                    File("/sys/class/net/$iface/statistics/rx_bytes")
+                        .readText().trim().toLong()
+                }.getOrNull()
+
+                val tx = runCatching {
+                    File("/sys/class/net/$iface/statistics/tx_bytes")
+                        .readText().trim().toLong()
+                }.getOrNull()
+
+                val current =
+                    if (rx != null && tx != null) rx to tx else null
+
+                val prior = previousTunCounters
+
+                val moving = current != null && prior != null &&
+                    (current.first > prior.first ||
+                     current.second > prior.second)
+
+                if (current != null) {
+                    previousTunCounters = current
+                }
+
+                val message = when {
+                    !isVpn ->
+                        "VPN NOT ACTIVE AS DEFAULT NETWORK"
+
+                    !hasDefaultV4 ->
+                        "VPN FOUND / IPV4 DEFAULT ROUTE NOT CONFIRMED"
+
+                    !interfaceUp ->
+                        "VPN ROUTE FOUND / INTERFACE NOT UP"
+
+                    moving ->
+                        "VPN ROUTE + TUN DATA FLOW VERIFIED"
+
+                    current == null ->
+                        "VPN ROUTE VERIFIED / COUNTERS UNAVAILABLE"
+
+                    else ->
+                        "VPN ROUTE VERIFIED / WAITING FOR DATA"
+                }
+
+                runOnUiThread {
+                    if (engineActive) {
+                        state.text = message
+
+                        if (iface.isNotBlank()) {
+                            mtu.text =
+                                "VPN interface: $iface\nMTU: ${props?.mtu ?: "Unavailable"}"
+                        }
+
+                        if (moving) {
+                            addLog(
+                                "TUN RX/TX counters advanced; " +
+                                "local tunnel traffic observed."
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    if (engineActive) {
+                        state.text = "ROUTE CHECK UNAVAILABLE"
+                    }
+                }
+            }
+        }, 0, 2, TimeUnit.SECONDS)
+
+        addLog(
+            "VPN route verification started: " +
+            "Android default route + TUN byte counters."
+        )
+    }
+
+    private fun stopVpnRouteVerification() {
+        routeCheckTask?.cancel(true)
+        routeCheckTask = null
+        previousTunCounters = null
     }
 
     private fun tcpProbe(host: String, port: Int): Long? {
@@ -454,6 +586,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopNetworkMonitor()
+        stopVpnRouteVerification()
+        routeExecutor.shutdownNow()
         executor.shutdownNow()
         dnsExecutor.shutdownNow()
         monitorExecutor.shutdownNow()

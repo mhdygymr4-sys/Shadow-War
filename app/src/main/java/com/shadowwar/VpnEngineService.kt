@@ -45,7 +45,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     companion object {
         const val ACTION_STATE = "com.shadowwar.ENGINE_STATE"
         const val EXTRA_STATE = "state"
-        const val EXTRA_PACKAGE = "package"
+        const val ACTION_STOP = "com.shadowwar.STOP_ENGINE"
         const val EXTRA_DNS = "dns"
         private const val CHANNEL = "shadowwar_engine"
         private const val NOTIFICATION_ID = 7101
@@ -57,7 +57,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var engineStarting = false
     private var commandServer: CommandServer? = null
     private var tunnel: ParcelFileDescriptor? = null
-    private var selectedPackage = ""
+    @Volatile private var stopRequested = false
     private var dnsAddress = "1.1.1.1"
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var underlyingNetwork: Network? = null
@@ -71,7 +71,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP") {
+        if (intent?.action == ACTION_STOP) {
             stopEngine()
             return START_NOT_STICKY
         }
@@ -82,13 +82,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             return START_NOT_STICKY
         }
 
-        selectedPackage = intent?.getStringExtra(EXTRA_PACKAGE).orEmpty()
+        stopRequested = false
         dnsAddress = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
-        if (selectedPackage.isBlank()) {
-            publish("ERROR: No application selected")
-            stopSelf()
-            return START_NOT_STICKY
-        }
 
         // Capture a validated physical underlay before establishing this VPN.
         underlyingNetwork = findPhysicalNetwork()
@@ -117,8 +112,13 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 startupStage = "Libbox startup"
                 startEngine()
                 engineStarting = false
-                publish("ENGINE_STARTED")
-                updateNotification("Engine active • $selectedPackage")
+                if (stopRequested) {
+                    Log.i(TAG, "Startup completed after stop request; closing engine")
+                    stopEngine()
+                } else {
+                    publish("ENGINE_STARTED")
+                    updateNotification("Engine active • all-device routing")
+                }
             } catch (t: Throwable) {
                 engineStarting = false
                 recordFailure(startupStage, t)
@@ -289,10 +289,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
               "mtu": $mtu,
               "auto_route": true,
               "strict_route": false,
-              "stack": "mixed",
-              "include_package": [
-                "${selectedPackage}"
-              ]
+              "stack": "mixed"
             }
           ],
           "outbounds": [
@@ -409,19 +406,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             while (dns.hasNext()) builder.addDnsServer(dns.next())
         }
 
-        val packages = options.getIncludePackage()
-        var allowedCount = 0
-        if (packages != null) {
-            while (packages.hasNext()) {
-                val pkg = packages.next()
-                builder.addAllowedApplication(pkg)
-                allowedCount++
-            }
-        }
-
-        if (allowedCount == 0) {
-            throw IllegalStateException("Engine did not provide an allowed application")
-        }
+        // No package allow-list or deny-list is installed: Android routes all apps.
 
         // This service does not bind protected sockets to a specific Network.
         // Android therefore uses the system default underlay; do not call
@@ -539,7 +524,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         destinationPort: Int
     ): ConnectionOwner {
         // Disabled temporarily: Android 15 SELinux denies /proc/net/tcp access.
-        // Per-app VPN filtering is handled independently by addAllowedApplication.
+        // Whole-device routing is configured by VPN routes, not owner lookup.
         Log.d(TAG, "Connection-owner lookup skipped")
         return ConnectionOwner()
     }
@@ -621,6 +606,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun stopEngine() {
+        stopRequested = true
         engineStarting = false
         try {
             commandServer?.closeService()

@@ -4,7 +4,6 @@ import android.app.Activity
 import android.os.Bundle
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.net.*
@@ -26,14 +25,11 @@ private const val GREEN = 0xFF42FF91.toInt()
 private const val MUTED = 0xFF91B5A0.toInt()
 private const val WHITE = 0xFFE9FFF1.toInt()
 
-data class Game(val name: String, val pkg: String)
 data class Result(val name: String, val ip: String, val ms: Long?)
 
 class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val dnsExecutor = Executors.newFixedThreadPool(4)
-    private lateinit var apps: List<Game>
-    private lateinit var spinner: Spinner
     private lateinit var state: TextView
     private lateinit var dns: TextView
     private lateinit var tcp: TextView
@@ -41,12 +37,9 @@ class MainActivity : Activity() {
     private lateinit var log: TextView
     private lateinit var radar: Radar
     private lateinit var start: Button
-    private lateinit var launch: Button
     private var engineActive = false
     private var receiverRegistered = false
     private var bestDnsIp = "1.1.1.1"
-    @Volatile private var pendingPackage = ""
-    @Volatile private var activePackage = ""
     private val vpnRequestCode = 7102
 
     private val engineReceiver = object : BroadcastReceiver() {
@@ -57,34 +50,25 @@ class MainActivity : Activity() {
                     engineActive = true
                     state.text = "VPN STARTED / TRAFFIC UNVERIFIED"
                     start.text = "STOP ENGINE"
-                    activePackage = pendingPackage
-                    spinner.isEnabled = false
-                    launch.isEnabled = activePackage.isNotBlank()
-                    addLog("VPN service started; game traffic is not yet verified.")
-                    addLog("Routed package: $activePackage")
+                    start.isEnabled = true
+                    addLog("VPN service started; all-device routing configured, traffic not yet verified.")
                 }
                 value == "STARTING" -> {
                     state.text = "STARTING REAL VPN ENGINE..."
-                    launch.isEnabled = false
+                    start.isEnabled = false
                 }
                 value.startsWith("ERROR") -> {
                     engineActive = false
                     state.text = value
                     start.text = "RETRY ENGINE"
-                    launch.isEnabled = false
-                    spinner.isEnabled = true
-                    activePackage = ""
-                    pendingPackage = ""
+                    start.isEnabled = true
                     addLog(value)
                 }
                 value == "STOPPED" -> {
                     engineActive = false
                     state.text = "ENGINE STOPPED"
                     start.text = "START ADAPTIVE SCAN"
-                    launch.isEnabled = false
-                    spinner.isEnabled = true
-                    activePackage = ""
-                    pendingPackage = ""
+                    start.isEnabled = true
                     addLog("VPN engine stopped.")
                 }
             }
@@ -118,7 +102,6 @@ class MainActivity : Activity() {
         window.statusBarColor = BG
         window.navigationBarColor = BG
         createUi()
-        scanApps()
         showNetwork()
         val filter = IntentFilter(VpnEngineService.ACTION_STATE)
         if (Build.VERSION.SDK_INT >= 33) {
@@ -146,9 +129,9 @@ class MainActivity : Activity() {
         left.addView(radar, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val selector = glass()
-        selector.addView(label("SELECT GAME / APPLICATION", 11f, GREEN, true))
-        spinner = Spinner(this)
-        selector.addView(spinner)
+        selector.addView(label("ROUTING MODE", 11f, GREEN, true))
+        selector.addView(label("ALL INSTALLED APPS", 17f, WHITE, true))
+        selector.addView(label("Device-wide VPN routing • no app filter", 10f, MUTED))
         left.addView(selector, LinearLayout.LayoutParams(-1, d(94)))
 
         val status = glass()
@@ -190,47 +173,12 @@ class MainActivity : Activity() {
         }
         right.addView(start, LinearLayout.LayoutParams(-1, d(48)))
 
-        launch = Button(this).apply {
-            text = "ENTER GAME"
-            setTextColor(GREEN)
-            setBackgroundColor(0xFF173B27.toInt())
-            isEnabled = false
-            setOnClickListener { launchGame() }
-        }
-        right.addView(launch, LinearLayout.LayoutParams(-1, d(46)))
-
         root.addView(left, LinearLayout.LayoutParams(0, -1, 1.08f).apply {
             marginEnd = d(10)
         })
         root.addView(right, LinearLayout.LayoutParams(0, -1, 1f))
         setContentView(root)
     }
-
-    private fun scanApps() {
-        apps = packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
-            .asSequence()
-            .filter { it.packageName != packageName }
-            .map {
-                val label = try {
-                    packageManager.getApplicationLabel(it).toString()
-                } catch (_: Exception) {
-                    it.packageName
-                }
-                Game(label, it.packageName)
-            }
-            .distinctBy { it.pkg }
-            .sortedBy { it.name.lowercase() }
-            .toList()
-
-        spinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            apps.map { "${it.name}  •  ${it.pkg}" }
-        )
-        addLog("${apps.size} installed applications detected.")
-    }
-
-    private fun selected() = apps.getOrNull(spinner.selectedItemPosition)
 
     private fun addLog(s: String) {
         log.text = (log.text.toString() + "\n" + s).takeLast(850)
@@ -254,21 +202,11 @@ class MainActivity : Activity() {
     }
 
     private fun runDiagnostics() {
-        val target = selected()
-        if (target == null) {
-            state.text = "SELECT AN APPLICATION"
-            return
-        }
-
-        pendingPackage = target.pkg
-        activePackage = ""
-        spinner.isEnabled = false
         start.isEnabled = false
-        launch.isEnabled = false
-        state.text = "ANALYZING ${target.name}…"
+        state.text = "ANALYZING NETWORK…"
         radar.scanning = true
         radar.invalidate()
-        addLog("Starting diagnostics for ${target.pkg}.")
+        addLog("Starting device network diagnostics.")
 
         executor.execute {
             val results = dnsTests()
@@ -286,12 +224,8 @@ class MainActivity : Activity() {
                     ?: "DNS tests failed; using fallback 1.1.1.1.")
                 addLog("TCP connect baseline (not game ping): $tcpResult")
                 addLog("Tunnel MTU uses a conservative network-aware cap; true path-MTU probing is unavailable without a reliable probe endpoint.")
-                addLog("Locked app for this session: $pendingPackage")
-                if (pendingPackage.isNotBlank()) requestVpnPermission()
-                else {
-                    spinner.isEnabled = true
-                    state.text = "SELECT AN APPLICATION"
-                }
+                addLog("DNS/TCP measurements are connectivity checks, not in-game ping.")
+                requestVpnPermission()
             }
         }
     }
@@ -301,7 +235,7 @@ class MainActivity : Activity() {
         if (permissionIntent != null) {
             startActivityForResult(permissionIntent, vpnRequestCode)
         } else {
-            startSelectedEngine()
+            startWholeDeviceEngine()
         }
     }
 
@@ -309,26 +243,17 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == vpnRequestCode) {
-            if (resultCode == RESULT_OK) startSelectedEngine()
+            if (resultCode == RESULT_OK) startWholeDeviceEngine()
             else {
                 state.text = "VPN PERMISSION DENIED"
-                spinner.isEnabled = true
-                pendingPackage = ""
                 addLog("VPN permission was not granted.")
+                start.isEnabled = true
             }
         }
     }
 
-    private fun startSelectedEngine() {
-        val pkg = pendingPackage.ifBlank { selected()?.pkg.orEmpty() }
-        if (pkg.isBlank()) {
-            spinner.isEnabled = true
-            state.text = "SELECT AN APPLICATION"
-            return
-        }
-        pendingPackage = pkg
+    private fun startWholeDeviceEngine() {
         val intent = Intent(this, VpnEngineService::class.java).apply {
-            putExtra(VpnEngineService.EXTRA_PACKAGE, pkg)
             putExtra(VpnEngineService.EXTRA_DNS, bestDnsIp)
         }
         try {
@@ -336,26 +261,28 @@ class MainActivity : Activity() {
             else startService(intent)
             state.text = "STARTING ENGINE..."
             start.isEnabled = false
-            spinner.isEnabled = false
         } catch (e: Exception) {
             state.text = "ENGINE START FAILED"
-            spinner.isEnabled = true
-            pendingPackage = ""
             addLog("Start error: ${e.message}")
             start.isEnabled = true
         }
     }
 
     private fun stopEngine() {
-        stopService(Intent(this, VpnEngineService::class.java))
-        engineActive = false
-        launch.isEnabled = false
-        spinner.isEnabled = true
-        activePackage = ""
-        pendingPackage = ""
-        start.text = "START ADAPTIVE SCAN"
-        start.isEnabled = true
-        state.text = "STOPPING ENGINE..."
+        val intent = Intent(this, VpnEngineService::class.java).apply {
+            action = VpnEngineService.ACTION_STOP
+        }
+        try {
+            // The Activity is foreground here; deliver STOP without creating a new FGS.
+            startService(intent)
+            state.text = "STOPPING ENGINE..."
+            start.isEnabled = false
+            addLog("Explicit stop command sent to VPN service.")
+        } catch (e: Exception) {
+            addLog("Stop command error: ${e.message}")
+            state.text = "STOP REQUEST FAILED"
+            start.isEnabled = true
+        }
     }
 
     private fun dnsTests(): List<Result> {
@@ -448,25 +375,6 @@ class MainActivity : Activity() {
                 null
             }
         }.joinToString("\n").ifBlank { "Connection failed" }
-    }
-
-    private fun launchGame() {
-        val pkg = activePackage.ifBlank { pendingPackage }
-        if (pkg.isBlank()) {
-            addLog("No application is locked to the active session.")
-            return
-        }
-        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
-        if (launchIntent == null) {
-            addLog("No launcher activity found for $pkg.")
-            return
-        }
-        try {
-            startActivity(launchIntent)
-            addLog("Launching selected app: $pkg")
-        } catch (e: Exception) {
-            addLog("Launch error for $pkg: ${e.message}")
-        }
     }
 
     override fun onDestroy() {

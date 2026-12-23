@@ -21,72 +21,76 @@ object MtuProbe {
             return MtuProbeResult(null, "ICMP DF unavailable; conservative fallback")
         }
 
-        val baseline = testMtu(576)
-        if (!baseline.passed) {
+        val executor = Executors.newFixedThreadPool(targets.size)
+        try {
+            val baseline = testMtu(576, executor)
+            if (!baseline.passed) {
+                return MtuProbeResult(
+                    null,
+                    "ICMP inconclusive: ${baseline.responders}/3 endpoints responded; fallback used"
+                )
+            }
+
+            var low = 576
+            var high = maximum
+            var best = 576
+
+            while (low <= high) {
+                if (Thread.currentThread().isInterrupted) {
+                    return MtuProbeResult(null, "Probe cancelled; fallback used")
+                }
+
+                val candidate = low + (high - low) / 2
+                val result = testMtu(candidate, executor)
+
+                if (result.passed) {
+                    best = candidate
+                    low = candidate + 1
+                } else {
+                    high = candidate - 1
+                }
+            }
+
+            repeat(2) {
+                if (Thread.currentThread().isInterrupted ||
+                    !testMtu(best, executor).passed) {
+                    return MtuProbeResult(null, "MTU boundary unstable; fallback used")
+                }
+            }
+
             return MtuProbeResult(
-                null,
-                "ICMP inconclusive: ${baseline.responders}/3 endpoints responded; fallback used"
+                best,
+                "IPv4 ICMP DF estimate: $best bytes; 3 probes per endpoint, 2/3 quorum, repeated confirmation; NOT game UDP MTU"
             )
+        } finally {
+            executor.shutdownNow()
         }
-
-        var low = 576
-        var high = maximum
-        var best = 576
-
-        while (low <= high) {
-            if (Thread.currentThread().isInterrupted) {
-                return MtuProbeResult(null, "Probe cancelled; fallback used")
-            }
-
-            val candidate = low + (high - low) / 2
-            val result = testMtu(candidate)
-
-            if (result.passed) {
-                best = candidate
-                low = candidate + 1
-            } else {
-                high = candidate - 1
-            }
-        }
-
-        repeat(2) {
-            if (Thread.currentThread().isInterrupted || !testMtu(best).passed) {
-                return MtuProbeResult(null, "MTU boundary unstable; fallback used")
-            }
-        }
-
-        return MtuProbeResult(
-            best,
-            "IPv4 ICMP DF estimate: $best bytes; 3 probes per endpoint, 2/3 quorum, repeated confirmation; NOT game UDP MTU"
-        )
     }
 
-    private fun testMtu(mtu: Int): Check {
+    private fun testMtu(
+        mtu: Int,
+        executor: java.util.concurrent.ExecutorService
+    ): Check {
         if (mtu !in 576..1500 || Thread.currentThread().isInterrupted) {
             return Check(false, 0)
         }
 
-        val executor = Executors.newFixedThreadPool(targets.size)
-        return try {
-            val futures = targets.map { host ->
-                executor.submit<Boolean> { pingDf(host, mtu) }
-            }
-
-            val passed = futures.count {
-                try {
-                    it.get(6, TimeUnit.SECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    false
-                } catch (_: Exception) {
-                    false
-                }
-            }
-
-            Check(passed >= 2, passed)
-        } finally {
-            executor.shutdownNow()
+        val futures = targets.map { host ->
+            executor.submit<Boolean> { pingDf(host, mtu) }
         }
+
+        val passed = futures.count {
+            try {
+                it.get(6, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        return Check(passed >= 2, passed)
     }
 
     private fun pingDf(host: String, mtu: Int): Boolean {

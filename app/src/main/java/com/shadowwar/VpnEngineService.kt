@@ -76,6 +76,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private var dnsAddress = "1.1.1.1"
     @Volatile private var activeRoutedPackage = ""
     @Volatile private var lastKnownForegroundPackage = ""
+    @Volatile private var cachedHomePackage = ""
+    @Volatile private var lastUsageQueryTime = 0L
     @Volatile private var routingCandidatePackage = ""
     @Volatile private var routingCandidateSamples = 0
     @Volatile private var lastReloadAttemptPackage = ""
@@ -273,7 +275,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 fixAndroidStack = true
                 commandServerListenPort = 0
                 commandServerSecret = ""
-                logMaxLines = 3000
+                logMaxLines = 1000
                 debug = false
                 crashReportSource = "ShadowWar"
                 appVersion = "1"
@@ -332,8 +334,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         val template = """
         {
           "log": {
-            "level": "info",
-            "timestamp": true
+            "level": "warn",
+            "timestamp": false
           },
           "dns": {
             "servers": [
@@ -415,15 +417,16 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
 
     private fun homePackageName(): String {
+        cachedHomePackage.takeIf { it.isNotBlank() }?.let { return it }
         return try {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val resolved = packageManager.resolveActivity(
                 homeIntent,
                 android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
             )
-            resolved?.activityInfo?.packageName
+            (resolved?.activityInfo?.packageName
                 ?.takeIf { it.isNotBlank() && it != packageName }
-                ?: packageName
+                ?: packageName).also { cachedHomePackage = it }
         } catch (_: Exception) {
             packageName
         }
@@ -446,7 +449,13 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
             val usage = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
             val now = System.currentTimeMillis()
-            val events = usage.queryEvents(now - 60_000L, now)
+            val previousQuery = lastUsageQueryTime
+            val from = if (previousQuery > 0L) {
+                (previousQuery - 1_000L).coerceAtLeast(0L)
+            } else {
+                (now - 60_000L).coerceAtLeast(0L)
+            }
+            val events = usage.queryEvents(from, now)
                 ?: return lastKnownForegroundPackage.ifBlank { home }
 
             var foreground = lastKnownForegroundPackage.ifBlank { home }
@@ -488,6 +497,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
             }
 
+            lastUsageQueryTime = now
             if (foreground == packageName) foreground = home
             lastKnownForegroundPackage = foreground
             foreground
@@ -518,13 +528,11 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             if (routingCandidatePackage != target) {
                 routingCandidatePackage = target
                 routingCandidateSamples = 1
-                Log.d(TAG, "Foreground route candidate: $target (1/3)")
                 return@scheduleWithFixedDelay
             }
 
             routingCandidateSamples++
             if (routingCandidateSamples < 3) {
-                Log.d(TAG, "Foreground route candidate: $target ($routingCandidateSamples/3)")
                 return@scheduleWithFixedDelay
             }
 
@@ -634,8 +642,6 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun openTun(options: TunOptions): Int {
         markStage("openTun.enter")
         ensureNotStopping()
-        try { tunnel?.close() } catch (_: Exception) {}
-        tunnel = null
         val requestedMtu = options.getMTU().coerceIn(576, 1500)
         val builder = Builder()
             .setSession("Shadow War")
@@ -708,7 +714,11 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 try { descriptor.close() } catch (_: Exception) {}
                 throw CancellationException("Stopped while establishing TUN")
             }
+            val previousTunnel = tunnel
             tunnel = descriptor
+            try { previousTunnel?.close() } catch (closeError: Exception) {
+                Log.w(TAG, "Previous TUN close warning", closeError)
+            }
         }
         Log.i(TAG, "Android VPN interface established; MTU=$requestedMtu")
         return descriptor.fd

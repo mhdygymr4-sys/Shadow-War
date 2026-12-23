@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private val dnsExecutor = Executors.newFixedThreadPool(4)
     private val monitorExecutor = Executors.newSingleThreadScheduledExecutor()
     private val routeExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val stunRandom = java.security.SecureRandom()
     @Volatile private var routeCheckTask: ScheduledFuture<*>? = null
     @Volatile private var previousTunCounters: Triple<Long, Long, Long>? = null
     @Volatile private var monitorTask: ScheduledFuture<*>? = null
@@ -76,6 +77,7 @@ class MainActivity : Activity() {
     private lateinit var log: TextView
     private lateinit var radar: Radar
     private lateinit var start: Button
+    @Volatile private var activityVisible = false
     private var engineActive = false
     private var engineStartingUi = false
     private var receiverRegistered = false
@@ -287,7 +289,7 @@ class MainActivity : Activity() {
             val results = dnsTests()
             val tcpResult = tcpTest()
             runOnUiThread {
-                val best = results.filter { it.ms != null }
+                val best = results.filter { it.ms != null && it.attempts > 0 && it.successes * 4 >= it.attempts * 3 }
                     .sortedWith(compareByDescending<Result> { it.successes }
                         .thenBy { it.ms ?: Long.MAX_VALUE })
                     .firstOrNull()
@@ -313,6 +315,7 @@ class MainActivity : Activity() {
     // TCP and UDP-DNS probes are diagnostic baselines, NOT game-server ping.
     // Delta between TCP samples is explicitly not labelled as UDP jitter.
     private fun startNetworkMonitor() {
+        if (!activityVisible || !engineActive) return
         if (monitorTask?.isCancelled == false && monitorTask?.isDone == false) return
 
         synchronized(monitorLock) {
@@ -327,12 +330,30 @@ class MainActivity : Activity() {
 
         monitor.text = "Sampling TCP + UDP-DNS + UDP-STUN stability..."
         monitorTask = monitorExecutor.scheduleWithFixedDelay({
+            if (!activityVisible || !engineActive || Thread.currentThread().isInterrupted) {
+                return@scheduleWithFixedDelay
+            }
+
             val targets = listOf("1.1.1.1", "8.8.8.8")
             val results = targets.map { host -> tcpProbe(host, 443) }
+
+            if (!activityVisible || !engineActive || Thread.currentThread().isInterrupted) {
+                return@scheduleWithFixedDelay
+            }
+
             val cycleRtt = results.filterNotNull()
                 .takeIf { it.isNotEmpty() }?.average()?.toLong()
             val udpDns = udpDnsProbe(bestDnsIp)
+
+            if (!activityVisible || !engineActive || Thread.currentThread().isInterrupted) {
+                return@scheduleWithFixedDelay
+            }
+
             val udpStun = udpStunProbe()
+
+            if (!activityVisible || !engineActive || Thread.currentThread().isInterrupted) {
+                return@scheduleWithFixedDelay
+            }
 
             val snapshot = synchronized(monitorLock) {
                 results.forEach { value -> monitorSuccess.addLast(value != null) }
@@ -375,7 +396,7 @@ class MainActivity : Activity() {
             }
 
             runOnUiThread {
-                if (engineActive) {
+                if (activityVisible && engineActive) {
                     monitor.text = buildString {
                         append("TCP avg p50/p95: ")
                         append(snapshot.tcp50?.toString() ?: "--")
@@ -401,7 +422,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-        }, 0, 5, TimeUnit.SECONDS)
+        }, 0, 10, TimeUnit.SECONDS)
 
         addLog("Monitor active: TCP percentiles + UDP DNS + TUN byte rate; not game ping.")
     }
@@ -461,9 +482,8 @@ class MainActivity : Activity() {
                 socket.soTimeout = 1800
                 socket.connect(server, port)
 
-                val transaction = ByteArray(12).also {
-                    java.security.SecureRandom().nextBytes(it)
-                }
+                val transaction = ByteArray(12)
+                stunRandom.nextBytes(transaction)
 
                 val request = ByteArray(20)
                 request[0] = 0
@@ -588,12 +608,16 @@ class MainActivity : Activity() {
     // Checks Android VPN default route and TUN byte counters.
     // This does not prove end-to-end delivery to game servers.
     private fun startVpnRouteVerification() {
+        if (!activityVisible || !engineActive) return
         routeCheckTask?.cancel(true)
         previousTunCounters = null
         lastRouteStatus = ""
         state.text = "VPN STARTED / VERIFYING ROUTE"
 
         routeCheckTask = routeExecutor.scheduleWithFixedDelay({
+            if (!activityVisible || !engineActive || Thread.currentThread().isInterrupted) {
+                return@scheduleWithFixedDelay
+            }
             try {
                 val cm = getSystemService(
                     Context.CONNECTIVITY_SERVICE
@@ -666,7 +690,7 @@ class MainActivity : Activity() {
                 if (statusChanged) lastRouteStatus = message
 
                 runOnUiThread {
-                    if (engineActive) {
+                    if (activityVisible && engineActive) {
                         state.text = message
 
                         if (iface.isNotBlank()) {
@@ -681,12 +705,12 @@ class MainActivity : Activity() {
                 }
             } catch (_: Exception) {
                 runOnUiThread {
-                    if (engineActive) {
+                    if (activityVisible && engineActive) {
                         state.text = "ROUTE CHECK UNAVAILABLE"
                     }
                 }
             }
-        }, 0, 2, TimeUnit.SECONDS)
+        }, 0, 5, TimeUnit.SECONDS)
 
         addLog(
             "VPN route verification started: " +
@@ -747,6 +771,22 @@ class MainActivity : Activity() {
         } else {
             startWholeDeviceEngine()
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        activityVisible = true
+        if (engineActive) {
+            startNetworkMonitor()
+            startVpnRouteVerification()
+        }
+    }
+
+    override fun onStop() {
+        activityVisible = false
+        stopNetworkMonitor()
+        stopVpnRouteVerification()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -888,16 +928,18 @@ class MainActivity : Activity() {
     }
 
     private fun dnsQuery(): ByteArray {
-        val out = ArrayList<Byte>()
-        listOf(0x51, 0x21, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0).forEach {
-            out.add(it.toByte())
-        }
-        "example.com".split(".").forEach {
-            out.add(it.length.toByte())
-            it.toByteArray(Charsets.US_ASCII).forEach(out::add)
-        }
-        out.add(0); out.add(0); out.add(1); out.add(0); out.add(1)
-        return out.toByteArray()
+        // Fixed DNS query for example.com A record; avoids boxed Byte
+        // objects and intermediate List/encoding allocations.
+        return byteArrayOf(
+            0x51, 0x21, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x07, 0x65, 0x78, 0x61,
+            0x6d, 0x70, 0x6c, 0x65,
+            0x03, 0x63, 0x6f, 0x6d,
+            0x00, 0x00, 0x01, 0x00,
+            0x01
+        )
     }
 
     private fun tcpTest(): String {

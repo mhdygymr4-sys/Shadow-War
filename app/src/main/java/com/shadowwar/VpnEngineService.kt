@@ -4,6 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.AppOpsManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.os.SystemClock
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -50,6 +57,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         const val EXTRA_DNS = "dns"
         const val EXTRA_TUNNEL_MTU = "tunnel_mtu"
         const val EXTRA_MTU_STATUS = "mtu_status"
+        const val EXTRA_ACTIVE_PACKAGE = "active_package"
         private const val CHANNEL = "shadowwar_engine"
         private const val NOTIFICATION_ID = 7101
         private const val TAG = "ShadowWarEngine"
@@ -66,6 +74,15 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var appliedTunnelMtu = 0
     @Volatile private var mtuProbeStatus = "MTU probe not run"
     private var dnsAddress = "1.1.1.1"
+    @Volatile private var activeRoutedPackage = ""
+    @Volatile private var lastKnownForegroundPackage = ""
+    @Volatile private var routingCandidatePackage = ""
+    @Volatile private var routingCandidateSamples = 0
+    @Volatile private var lastReloadAttemptPackage = ""
+    @Volatile private var lastReloadAttemptAt = 0L
+    @Volatile private var configTemplate = ""
+    private val routingExecutor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var routingTask: ScheduledFuture<*>? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var underlyingNetwork: Network? = null
     private val connectivity by lazy {
@@ -124,7 +141,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                         engineStarting = false
                         startupThread = null
                         publish("ENGINE_STARTED")
-                        updateNotification("Engine active • all-device routing")
+                        updateNotification("Engine active • foreground app routing")
                         false
                     }
                 }
@@ -312,7 +329,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             """["172.19.0.1/30"]"""
         }
 
-        val config = """
+        val template = """
         {
           "log": {
             "level": "info",
@@ -338,7 +355,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
               "mtu": $mtu,
               "auto_route": true,
               "strict_route": false,
-              "stack": "mixed"
+              "stack": "mixed",
+              "include_package": [__SHADOW_ACTIVE_PACKAGE_JSON__]
             }
           ],
           "outbounds": [
@@ -353,6 +371,14 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
           }
         }
         """.trimIndent()
+        this.configTemplate = template
+        val initialPackage = homePackageName()
+        activeRoutedPackage = initialPackage
+        lastKnownForegroundPackage = initialPackage
+        val config = template.replace(
+            "__SHADOW_ACTIVE_PACKAGE_JSON__",
+            JSONObject.quote(initialPackage)
+        )
 
         Log.i(TAG, "Applying tunnel MTU=$mtu, IPv6=$ipv6Enabled, DNS=$dnsAddress")
         markStage("Libbox.checkConfig")
@@ -378,12 +404,185 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         ensureNotStopping()
         server.startOrReloadService(config, OverrideOptions())
         ensureNotStopping()
+        startForegroundRoutingMonitor()
 
         markStage("Network monitor registration")
         registerNetworkMonitor()
         ensureNotStopping()
 
         markStage("Engine ready")
+    }
+
+
+    private fun homePackageName(): String {
+        return try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved = packageManager.resolveActivity(
+                homeIntent,
+                android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
+            )
+            resolved?.activityInfo?.packageName
+                ?.takeIf { it.isNotBlank() && it != packageName }
+                ?: packageName
+        } catch (_: Exception) {
+            packageName
+        }
+    }
+
+    private fun detectForegroundPackage(): String {
+        val home = homePackageName()
+        return try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val allowed = appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                packageName
+            ) == AppOpsManager.MODE_ALLOWED
+
+            if (!allowed) {
+                lastKnownForegroundPackage = home
+                return home
+            }
+
+            val usage = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val now = System.currentTimeMillis()
+            val events = usage.queryEvents(now - 60_000L, now)
+                ?: return lastKnownForegroundPackage.ifBlank { home }
+
+            var foreground = lastKnownForegroundPackage.ifBlank { home }
+            val event = UsageEvents.Event()
+
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    event.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE
+                ) {
+                    foreground = home
+                    continue
+                }
+
+                val eventPackage = event.packageName ?: continue
+                if (eventPackage.isBlank()) continue
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    when (event.eventType) {
+                        UsageEvents.Event.ACTIVITY_RESUMED -> {
+                            foreground = eventPackage
+                        }
+                        UsageEvents.Event.ACTIVITY_PAUSED,
+                        UsageEvents.Event.ACTIVITY_STOPPED -> {
+                            if (foreground == eventPackage) foreground = home
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    when (event.eventType) {
+                        UsageEvents.Event.MOVE_TO_FOREGROUND -> {
+                            foreground = eventPackage
+                        }
+                        UsageEvents.Event.MOVE_TO_BACKGROUND -> {
+                            if (foreground == eventPackage) foreground = home
+                        }
+                    }
+                }
+            }
+
+            if (foreground == packageName) foreground = home
+            lastKnownForegroundPackage = foreground
+            foreground
+        } catch (e: Exception) {
+            Log.w(TAG, "Foreground app detection failed", e)
+            lastKnownForegroundPackage.ifBlank { home }
+        }
+    }
+
+    private fun startForegroundRoutingMonitor() {
+        routingTask?.cancel(true)
+        routingCandidatePackage = ""
+        routingCandidateSamples = 0
+        lastReloadAttemptPackage = ""
+        lastReloadAttemptAt = 0L
+
+        routingTask = routingExecutor.scheduleWithFixedDelay({
+            if (stopRequested) return@scheduleWithFixedDelay
+
+            val target = detectForegroundPackage()
+            if (target.isBlank() || target == activeRoutedPackage) {
+                routingCandidatePackage = ""
+                routingCandidateSamples = 0
+                return@scheduleWithFixedDelay
+            }
+
+            // Require three consecutive observations of the same foreground app.
+            if (routingCandidatePackage != target) {
+                routingCandidatePackage = target
+                routingCandidateSamples = 1
+                Log.d(TAG, "Foreground route candidate: $target (1/3)")
+                return@scheduleWithFixedDelay
+            }
+
+            routingCandidateSamples++
+            if (routingCandidateSamples < 3) {
+                Log.d(TAG, "Foreground route candidate: $target ($routingCandidateSamples/3)")
+                return@scheduleWithFixedDelay
+            }
+
+            // Avoid retrying a failed reload on every monitor tick.
+            val now = SystemClock.elapsedRealtime()
+            if (lastReloadAttemptPackage == target &&
+                now - lastReloadAttemptAt < 12_000L
+            ) {
+                return@scheduleWithFixedDelay
+            }
+
+            try {
+                if (stopRequested) return@scheduleWithFixedDelay
+
+                val server = commandServer ?: return@scheduleWithFixedDelay
+                if (!configTemplate.contains("__SHADOW_ACTIVE_PACKAGE_JSON__")) {
+                    throw IllegalStateException("Package placeholder missing from config")
+                }
+
+                val updatedConfig = configTemplate.replace(
+                    "__SHADOW_ACTIVE_PACKAGE_JSON__",
+                    JSONObject.quote(target)
+                )
+
+                if (updatedConfig == configTemplate) {
+                    throw IllegalStateException("Foreground package replacement failed")
+                }
+
+                // Throttle every attempt, including config-validation failures.
+                lastReloadAttemptPackage = target
+                lastReloadAttemptAt = SystemClock.elapsedRealtime()
+
+                Libbox.checkConfig(updatedConfig)
+                if (stopRequested) return@scheduleWithFixedDelay
+
+                Log.i(TAG, "Reloading route for stable foreground app: $target")
+                server.startOrReloadService(updatedConfig, OverrideOptions())
+
+                if (stopRequested) return@scheduleWithFixedDelay
+
+                activeRoutedPackage = target
+                routingCandidatePackage = ""
+                routingCandidateSamples = 0
+                updateNotification("Foreground app • $target")
+                publish("APP_ROUTED")
+                Log.i(TAG, "Foreground routing switched successfully: $target")
+            } catch (e: Exception) {
+                Log.e(TAG, "Foreground route reload failed: $target", e)
+                // Keep the old active package. Retry only after the cooldown.
+            }
+        }, 500, 900, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopForegroundRoutingMonitor() {
+        routingTask?.cancel(true)
+        routingCandidatePackage = ""
+        routingCandidateSamples = 0
+        routingTask = null
     }
 
     private fun registerNetworkMonitor() {
@@ -482,7 +681,21 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             while (dns.hasNext()) builder.addDnsServer(dns.next())
         }
 
-        // No package allow-list or deny-list is installed: Android routes all apps.
+        val allowedPackages = options.getIncludePackage()
+            ?: throw IllegalStateException("Missing include_package filter; refusing device-wide VPN")
+        var allowedCount = 0
+        while (allowedPackages.hasNext()) {
+            val allowedPackage = allowedPackages.next()
+            if (allowedPackage.isBlank()) {
+                throw IllegalStateException("Empty package in VPN allow-list")
+            }
+            builder.addAllowedApplication(allowedPackage)
+            allowedCount++
+        }
+        if (allowedCount == 0) {
+            throw IllegalStateException("Empty VPN allow-list; refusing device-wide routing")
+        }
+        Log.i(TAG, "Android VPN allow-list applied: $allowedCount package(s)")
 
         // This service does not bind protected sockets to a specific Network.
         // Android therefore uses the system default underlay; do not call
@@ -689,6 +902,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun requestStopEngine() {
+        stopForegroundRoutingMonitor()
         val worker: Thread?
         val server: CommandServer?
         val descriptor: ParcelFileDescriptor?
@@ -756,6 +970,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 .putExtra(EXTRA_STATE, state)
                 .putExtra(EXTRA_TUNNEL_MTU, appliedTunnelMtu)
                 .putExtra(EXTRA_MTU_STATUS, mtuProbeStatus)
+                .putExtra(EXTRA_ACTIVE_PACKAGE, activeRoutedPackage)
         )
     }
 
@@ -810,6 +1025,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onDestroy() {
+        stopForegroundRoutingMonitor()
+        routingExecutor.shutdownNow()
         val server: CommandServer?
         val descriptor: ParcelFileDescriptor?
         val callback: ConnectivityManager.NetworkCallback?

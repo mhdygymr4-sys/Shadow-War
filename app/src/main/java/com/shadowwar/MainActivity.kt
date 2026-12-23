@@ -1,6 +1,8 @@
 package com.shadowwar
 
 import android.app.Activity
+import android.app.AppOpsManager
+import android.provider.Settings
 import android.os.Bundle
 import android.os.SystemClock
 import android.content.Context
@@ -78,6 +80,8 @@ class MainActivity : Activity() {
     private var engineStartingUi = false
     private var receiverRegistered = false
     private var bestDnsIp = "1.1.1.1"
+    private var pendingUsageAccess = false
+    private lateinit var routingModeText: TextView
     private val vpnRequestCode = 7102
 
     private val engineReceiver = object : BroadcastReceiver() {
@@ -101,9 +105,16 @@ class MainActivity : Activity() {
                         addLog(mtuStatus)
                     }
 
-                    addLog("VPN service started; all-device routing configured, traffic not yet verified.")
+                    addLog("VPN service started; foreground-app routing configured, traffic not yet verified.")
                     startNetworkMonitor()
                     startVpnRouteVerification()
+                }
+                value == "APP_ROUTED" -> {
+                    val routed = intent?.getStringExtra(VpnEngineService.EXTRA_ACTIVE_PACKAGE).orEmpty()
+                    if (routed.isNotBlank()) {
+                        routingModeText.text = "Routing: $routed"
+                        addLog("Foreground route changed: $routed")
+                    }
                 }
                 value == "STARTING" -> {
                     engineStartingUi = true
@@ -191,8 +202,9 @@ class MainActivity : Activity() {
 
         val selector = glass()
         selector.addView(label("ROUTING MODE", 11f, GREEN, true))
-        selector.addView(label("ALL INSTALLED APPS", 17f, WHITE, true))
-        selector.addView(label("Device-wide VPN routing • no app filter", 10f, MUTED))
+        selector.addView(label("FOREGROUND APP ROUTING", 17f, WHITE, true))
+        routingModeText = label("Waiting for active app…", 10f, MUTED)
+        selector.addView(routingModeText)
         left.addView(selector, LinearLayout.LayoutParams(-1, d(94)))
 
         val status = glass()
@@ -700,12 +712,55 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun hasUsageAccess(): Boolean {
+        return try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                packageName
+            ) == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun requestVpnPermission() {
+        if (!hasUsageAccess()) {
+            pendingUsageAccess = true
+            state.text = "USAGE ACCESS REQUIRED"
+            addLog("Grant Usage Access to enable foreground-app routing.")
+            try {
+                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            } catch (e: Exception) {
+                pendingUsageAccess = false
+                state.text = "CANNOT OPEN USAGE ACCESS SETTINGS"
+                addLog("Usage Access settings error: ${e.message}")
+                start.isEnabled = true
+            }
+            return
+        }
+
         val permissionIntent = VpnService.prepare(this)
         if (permissionIntent != null) {
             startActivityForResult(permissionIntent, vpnRequestCode)
         } else {
             startWholeDeviceEngine()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pendingUsageAccess) {
+            pendingUsageAccess = false
+            if (hasUsageAccess()) {
+                addLog("Usage Access granted.")
+                requestVpnPermission()
+            } else {
+                state.text = "USAGE ACCESS NOT GRANTED"
+                addLog("Foreground routing requires Usage Access.")
+                start.isEnabled = true
+            }
         }
     }
 

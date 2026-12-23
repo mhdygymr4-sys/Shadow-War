@@ -44,7 +44,9 @@ private data class MonitorSnapshot(
     val dns95: Long?,
     val tcpDeltaMedian: Long?,
     val tcpFailureRate: Int,
-    val dnsFailureRate: Int
+    val dnsFailureRate: Int,
+    val udpStun50: Long?,
+    val udpStunFailureRate: Int
 )
 
 class MainActivity : Activity() {
@@ -56,11 +58,14 @@ class MainActivity : Activity() {
     @Volatile private var previousTunCounters: Triple<Long, Long, Long>? = null
     @Volatile private var monitorTask: ScheduledFuture<*>? = null
     @Volatile private var latestTunRate = "TUN rate: waiting for counters"
+    @Volatile private var lastRouteStatus = ""
     private val monitorLock = Any()
     private val monitorSuccess = ArrayDeque<Boolean>()
     private val udpDnsSuccess = ArrayDeque<Boolean>()
+    private val udpStunSuccess = ArrayDeque<Boolean>()
     private val tcpSamples = ArrayDeque<Long>()
     private val udpDnsSamples = ArrayDeque<Long>()
+    private val udpStunSamples = ArrayDeque<Long>()
     private lateinit var state: TextView
     private lateinit var dns: TextView
     private lateinit var tcp: TextView
@@ -301,29 +306,36 @@ class MainActivity : Activity() {
         synchronized(monitorLock) {
             monitorSuccess.clear()
             udpDnsSuccess.clear()
+            udpStunSuccess.clear()
             tcpSamples.clear()
             udpDnsSamples.clear()
+            udpStunSamples.clear()
             latestTunRate = "TUN rate: waiting for counters"
         }
 
-        monitor.text = "Sampling TCP + UDP-DNS stability..."
+        monitor.text = "Sampling TCP + UDP-DNS + UDP-STUN stability..."
         monitorTask = monitorExecutor.scheduleWithFixedDelay({
             val targets = listOf("1.1.1.1", "8.8.8.8")
             val results = targets.map { host -> tcpProbe(host, 443) }
             val cycleRtt = results.filterNotNull()
                 .takeIf { it.isNotEmpty() }?.average()?.toLong()
             val udpDns = udpDnsProbe(bestDnsIp)
+            val udpStun = udpStunProbe()
 
             val snapshot = synchronized(monitorLock) {
                 results.forEach { value -> monitorSuccess.addLast(value != null) }
                 udpDnsSuccess.addLast(udpDns != null)
+                udpStunSuccess.addLast(udpStun != null)
                 if (cycleRtt != null) tcpSamples.addLast(cycleRtt)
                 if (udpDns != null) udpDnsSamples.addLast(udpDns)
+                if (udpStun != null) udpStunSamples.addLast(udpStun)
 
                 while (monitorSuccess.size > 24) monitorSuccess.removeFirst()
                 while (udpDnsSuccess.size > 24) udpDnsSuccess.removeFirst()
+                while (udpStunSuccess.size > 24) udpStunSuccess.removeFirst()
                 while (tcpSamples.size > 48) tcpSamples.removeFirst()
                 while (udpDnsSamples.size > 24) udpDnsSamples.removeFirst()
+                while (udpStunSamples.size > 24) udpStunSamples.removeFirst()
 
                 val tcpValues = tcpSamples.toList()
                 val dnsValues = udpDnsSamples.toList()
@@ -333,6 +345,7 @@ class MainActivity : Activity() {
 
                 val tcpFailures = monitorSuccess.count { !it }
                 val dnsFailures = udpDnsSuccess.count { !it }
+                val stunFailures = udpStunSuccess.count { !it }
                 MonitorSnapshot(
                     tcp50 = median(tcpValues),
                     tcp95 = percentile(tcpValues, 0.95),
@@ -342,7 +355,10 @@ class MainActivity : Activity() {
                     tcpFailureRate = if (monitorSuccess.isEmpty()) 0
                         else tcpFailures * 100 / monitorSuccess.size,
                     dnsFailureRate = if (udpDnsSuccess.isEmpty()) 0
-                        else dnsFailures * 100 / udpDnsSuccess.size
+                        else dnsFailures * 100 / udpDnsSuccess.size,
+                    udpStun50 = median(udpStunSamples.toList()),
+                    udpStunFailureRate = if (udpStunSuccess.isEmpty()) 0
+                        else stunFailures * 100 / udpStunSuccess.size
                 )
             }
 
@@ -361,11 +377,15 @@ class MainActivity : Activity() {
                         append(snapshot.dns95?.toString() ?: "--")
                         append(" ms • DNS fail ")
                         append(snapshot.dnsFailureRate)
+                        append("%\nUDP-STUN p50: ")
+                        append(snapshot.udpStun50?.let { "$it ms" } ?: "--")
+                        append(" • no-response ")
+                        append(snapshot.udpStunFailureRate)
                         append("%\nΔTCP median: ")
                         append(snapshot.tcpDeltaMedian?.let { "$it ms" } ?: "--")
                         append(" • ")
                         append(latestTunRate)
-                        append("\nTCP/UDP-DNS diagnostics • NOT GAME PING/JITTER")
+                        append("\nTCP/UDP-DNS/STUN diagnostics • NOT GAME PING/JITTER")
                     }
                 }
             }
@@ -418,15 +438,139 @@ class MainActivity : Activity() {
         }
     }
 
+
+    // RFC 5389 STUN Binding request. Diagnostic only; not game ping.
+    private fun udpStunProbe(): Long? {
+        return try {
+            val server = InetAddress.getByName("stun.l.google.com")
+            val port = 19302
+
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 1800
+                socket.connect(server, port)
+
+                val transaction = ByteArray(12).also {
+                    java.security.SecureRandom().nextBytes(it)
+                }
+
+                val request = ByteArray(20)
+                request[0] = 0
+                request[1] = 1
+                request[4] = 0x21
+                request[5] = 0x12
+                request[6] = 0xA4.toByte()
+                request[7] = 0x42
+                System.arraycopy(transaction, 0, request, 8, 12)
+
+                val started = System.nanoTime()
+                socket.send(DatagramPacket(request, request.size, server, port))
+
+                val buffer = ByteArray(512)
+                val response = DatagramPacket(buffer, buffer.size)
+                socket.receive(response)
+
+                val length = response.length
+                if (response.address != server || response.port != port || length < 20) {
+                    return@use null
+                }
+
+                fun u16(offset: Int): Int =
+                    ((buffer[offset].toInt() and 0xff) shl 8) or
+                    (buffer[offset + 1].toInt() and 0xff)
+
+                val messageLength = u16(2)
+                if (
+                    u16(0) != 0x0101 ||
+                    messageLength % 4 != 0 ||
+                    messageLength != length - 20 ||
+                    buffer[4] != 0x21.toByte() ||
+                    buffer[5] != 0x12.toByte() ||
+                    buffer[6] != 0xA4.toByte() ||
+                    buffer[7] != 0x42.toByte() ||
+                    !(0 until 12).all { buffer[8 + it] == transaction[it] }
+                ) {
+                    return@use null
+                }
+
+                var offset = 20
+                val end = 20 + messageLength
+                var mappedAddressFound = false
+
+                while (offset < end) {
+                    if (offset + 4 > end) return@use null
+
+                    val type = u16(offset)
+                    val attrLength = u16(offset + 2)
+                    val paddedLength = (attrLength + 3) / 4 * 4
+
+                    if (offset + 4 + paddedLength > end) return@use null
+
+                    if (type == 0x0020 || type == 0x0001) {
+                        if (attrLength < 4) return@use null
+
+                        val family = buffer[offset + 5].toInt() and 0xff
+                        val validAddressLength =
+                            (family == 1 && attrLength == 8) ||
+                            (family == 2 && attrLength == 20)
+
+                        if (!validAddressLength) return@use null
+                        mappedAddressFound = true
+                    }
+
+                    offset += 4 + paddedLength
+                }
+
+                if (!mappedAddressFound || offset != end) null
+                else (System.nanoTime() - started) / 1_000_000
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun stopNetworkMonitor() {
         monitorTask?.cancel(true)
         monitorTask = null
         synchronized(monitorLock) {
             monitorSuccess.clear()
             udpDnsSuccess.clear()
+            udpStunSuccess.clear()
             tcpSamples.clear()
             udpDnsSamples.clear()
+            udpStunSamples.clear()
         }
+    }
+
+    // Read interface counters using sysfs first, then procfs as fallback.
+    private fun readInterfaceCounters(iface: String): Pair<Long, Long>? {
+        if (iface.isBlank()) return null
+
+        val rx = runCatching {
+            File("/sys/class/net/$iface/statistics/rx_bytes")
+                .readText().trim().toLong()
+        }.getOrNull()
+
+        val tx = runCatching {
+            File("/sys/class/net/$iface/statistics/tx_bytes")
+                .readText().trim().toLong()
+        }.getOrNull()
+
+        if (rx != null && tx != null) return rx to tx
+
+        return runCatching {
+            val row = File("/proc/net/dev").useLines { lines ->
+                lines.firstOrNull {
+                    it.substringBefore(":").trim() == iface
+                }
+            } ?: return@runCatching null
+
+            val fields = row.substringAfter(":").trim().split(Regex("\\s+"))
+            if (fields.size < 16) return@runCatching null
+
+            val procRx = fields[0].toLongOrNull() ?: return@runCatching null
+            val procTx = fields[8].toLongOrNull() ?: return@runCatching null
+            procRx to procTx
+        }.getOrNull()
     }
 
     // Checks Android VPN default route and TUN byte counters.
@@ -434,6 +578,7 @@ class MainActivity : Activity() {
     private fun startVpnRouteVerification() {
         routeCheckTask?.cancel(true)
         previousTunCounters = null
+        lastRouteStatus = ""
         state.text = "VPN STARTED / VERIFYING ROUTE"
 
         routeCheckTask = routeExecutor.scheduleWithFixedDelay({
@@ -451,30 +596,21 @@ class MainActivity : Activity() {
 
                 val iface = props?.interfaceName.orEmpty()
 
-                val hasDefaultV4 = props?.routes?.any {
-                    it.isDefaultRoute &&
-                    it.destination.address is Inet4Address
-                } == true
+                val hasDefaultRoute =
+                    props?.routes?.any { it.isDefaultRoute } == true
 
                 val netIf = if (iface.isNotBlank())
-                    NetworkInterface.getByName(iface)
+                    runCatching { NetworkInterface.getByName(iface) }.getOrNull()
                 else null
 
-                val interfaceUp = netIf?.isUp == true
-
-                val rx = runCatching {
-                    File("/sys/class/net/$iface/statistics/rx_bytes")
-                        .readText().trim().toLong()
-                }.getOrNull()
-
-                val tx = runCatching {
-                    File("/sys/class/net/$iface/statistics/tx_bytes")
-                        .readText().trim().toLong()
-                }.getOrNull()
+                // null means state is unknown, not that the interface is down.
+                val interfaceUp = runCatching { netIf?.isUp }.getOrNull()
+                val counters = readInterfaceCounters(iface)
 
                 val now = SystemClock.elapsedRealtime()
-                val current =
-                    if (rx != null && tx != null) Triple(rx, tx, now) else null
+                val current = counters?.let {
+                    Triple(it.first, it.second, now)
+                }
 
                 val prior = previousTunCounters
 
@@ -498,11 +634,11 @@ class MainActivity : Activity() {
                     !isVpn ->
                         "VPN NOT ACTIVE AS DEFAULT NETWORK"
 
-                    !hasDefaultV4 ->
-                        "VPN FOUND / IPV4 DEFAULT ROUTE NOT CONFIRMED"
+                    !hasDefaultRoute ->
+                        "VPN FOUND / DEFAULT ROUTE NOT CONFIRMED"
 
-                    !interfaceUp ->
-                        "VPN ROUTE FOUND / INTERFACE NOT UP"
+                    interfaceUp == false ->
+                        "VPN ROUTE FOUND / INTERFACE DOWN"
 
                     moving ->
                         "VPN ROUTE + TUN DATA FLOW VERIFIED"
@@ -514,6 +650,9 @@ class MainActivity : Activity() {
                         "VPN ROUTE VERIFIED / WAITING FOR DATA"
                 }
 
+                val statusChanged = message != lastRouteStatus
+                if (statusChanged) lastRouteStatus = message
+
                 runOnUiThread {
                     if (engineActive) {
                         state.text = message
@@ -523,11 +662,8 @@ class MainActivity : Activity() {
                                 "VPN interface: $iface\nMTU: ${props?.mtu ?: "Unavailable"}\n$latestTunRate"
                         }
 
-                        if (moving) {
-                            addLog(
-                                "TUN RX/TX counters advanced; " +
-                                "local tunnel traffic observed."
-                            )
+                        if (statusChanged) {
+                            addLog("Route verification: $message")
                         }
                     }
                 }

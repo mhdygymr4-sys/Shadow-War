@@ -289,13 +289,13 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         val fallbackMtu = recommendedTunnelMtu()
         val ipv6Available = hasUsableIPv6()
 
-        // The probe is IPv4 ICMP only. A confirmed IPv4 path below 1280 cannot
-        // safely carry IPv6 on this shared TUN MTU, so disable TUN IPv6 in that case.
-        // If probing is unavailable, stay at the conservative 1280-byte ceiling.
+        // IPv6 needs an MTU of at least 1280 bytes, not exactly 1280.
+        // Keep IPv6 only when the measured IPv4 estimate is also >= 1280.
+        // If ICMP probing is inconclusive, retain the conservative fallback.
         val ipv6Enabled = ipv6Available && (probe.mtu == null || probe.mtu >= 1280)
         val mtu = when {
-            probe.mtu == null -> fallbackMtu.coerceAtMost(1280)
-            ipv6Enabled -> 1280
+            probe.mtu == null -> fallbackMtu.coerceIn(576, 1280)
+            ipv6Enabled -> probe.mtu.coerceIn(1280, 1500)
             else -> probe.mtu.coerceIn(576, 1500)
         }
 

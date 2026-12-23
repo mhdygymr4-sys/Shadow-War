@@ -15,7 +15,9 @@ import android.view.*
 import android.view.animation.*
 import android.widget.*
 import java.net.*
+import java.util.ArrayDeque
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
@@ -30,10 +32,17 @@ data class Result(val name: String, val ip: String, val ms: Long?)
 class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val dnsExecutor = Executors.newFixedThreadPool(4)
+    private val monitorExecutor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var monitorTask: ScheduledFuture<*>? = null
+    private val monitorLock = Any()
+    private val monitorSuccess = ArrayDeque<Boolean>()
+    private var lastMonitorRtt: Long? = null
+    private var jitterEstimate = 0.0
     private lateinit var state: TextView
     private lateinit var dns: TextView
     private lateinit var tcp: TextView
     private lateinit var mtu: TextView
+    private lateinit var monitor: TextView
     private lateinit var log: TextView
     private lateinit var radar: Radar
     private lateinit var start: Button
@@ -52,6 +61,7 @@ class MainActivity : Activity() {
                     start.text = "STOP ENGINE"
                     start.isEnabled = true
                     addLog("VPN service started; all-device routing configured, traffic not yet verified.")
+                    startNetworkMonitor()
                 }
                 value == "STARTING" -> {
                     state.text = "STARTING REAL VPN ENGINE..."
@@ -62,6 +72,7 @@ class MainActivity : Activity() {
                     state.text = value
                     start.text = "RETRY ENGINE"
                     start.isEnabled = true
+                    stopNetworkMonitor()
                     addLog(value)
                 }
                 value == "STOPPED" -> {
@@ -69,6 +80,8 @@ class MainActivity : Activity() {
                     state.text = "ENGINE STOPPED"
                     start.text = "START ADAPTIVE SCAN"
                     start.isEnabled = true
+                    stopNetworkMonitor()
+                    monitor.text = "Monitor idle • start engine to measure"
                     addLog("VPN engine stopped.")
                 }
             }
@@ -155,9 +168,11 @@ class MainActivity : Activity() {
 
         val net = glass()
         net.addView(label("NETWORK INTELLIGENCE", 11f, GREEN, true))
-        mtu = label("Reading interface…", 12f)
+        mtu = label("Reading interface…", 11f)
         net.addView(mtu)
-        right.addView(net, LinearLayout.LayoutParams(-1, d(74)))
+        monitor = label("Monitor idle • start engine to measure", 11f, MUTED)
+        net.addView(monitor)
+        right.addView(net, LinearLayout.LayoutParams(-1, d(92)))
 
         val logs = glass()
         logs.addView(label("LIVE SYSTEM LOG", 11f, GREEN, true))
@@ -227,6 +242,66 @@ class MainActivity : Activity() {
                 addLog("DNS/TCP measurements are connectivity checks, not in-game ping.")
                 requestVpnPermission()
             }
+        }
+    }
+
+    // TCP handshakes are a network stability baseline, not ICMP packet loss
+    // and not the Call of Duty in-game ping.
+    private fun startNetworkMonitor() {
+        if (monitorTask?.isCancelled == false && monitorTask?.isDone == false) return
+        synchronized(monitorLock) {
+            monitorSuccess.clear()
+            lastMonitorRtt = null
+            jitterEstimate = 0.0
+        }
+        monitor.text = "Sampling network stability…"
+        monitorTask = monitorExecutor.scheduleWithFixedDelay({
+            val targets = listOf("1.1.1.1", "8.8.8.8")
+            val results = targets.map { host -> tcpProbe(host, 443) }
+            val successes = results.filterNotNull()
+            val rtt = if (successes.isEmpty()) null else successes.average().toLong()
+            val snapshot = synchronized(monitorLock) {
+                results.forEach { monitorSuccess.addLast(it != null) }
+                while (monitorSuccess.size > 24) monitorSuccess.removeFirst()
+                if (rtt != null) {
+                    lastMonitorRtt?.let { previous ->
+                        val delta = kotlin.math.abs(rtt - previous).toDouble()
+                        jitterEstimate = if (jitterEstimate == 0.0) delta else (jitterEstimate * 0.7 + delta * 0.3)
+                    }
+                    lastMonitorRtt = rtt
+                }
+                val failures = monitorSuccess.count { !it }
+                val failRate = if (monitorSuccess.isEmpty()) 0 else failures * 100 / monitorSuccess.size
+                Triple(rtt, failRate, jitterEstimate.toLong())
+            }
+            runOnUiThread {
+                if (engineActive) {
+                    val (value, failRate, delta) = snapshot
+                    monitor.text = if (value == null) {
+                        "TCP probes failing • check network • not game ping"
+                    } else {
+                        "TCP ${value} ms  •  Fail ${failRate}%  •  Δ ~${delta} ms"
+                    }
+                }
+            }
+        }, 0, 5, TimeUnit.SECONDS)
+        addLog("Stability monitor active: TCP baseline only, not in-game ping.")
+    }
+
+    private fun stopNetworkMonitor() {
+        monitorTask?.cancel(true)
+        monitorTask = null
+    }
+
+    private fun tcpProbe(host: String, port: Int): Long? {
+        return try {
+            Socket().use { socket ->
+                val started = System.nanoTime()
+                socket.connect(InetSocketAddress(host, port), 1300)
+                (System.nanoTime() - started) / 1_000_000
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -378,8 +453,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopNetworkMonitor()
         executor.shutdownNow()
         dnsExecutor.shutdownNow()
+        monitorExecutor.shutdownNow()
         if (receiverRegistered) {
             try { unregisterReceiver(engineReceiver) } catch (_: Exception) {}
         }

@@ -2,6 +2,7 @@ package com.shadowwar
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.SystemClock
 import android.content.Context
 import android.content.Intent
 import android.graphics.*
@@ -28,7 +29,23 @@ private const val GREEN = 0xFF42FF91.toInt()
 private const val MUTED = 0xFF91B5A0.toInt()
 private const val WHITE = 0xFFE9FFF1.toInt()
 
-data class Result(val name: String, val ip: String, val ms: Long?)
+data class Result(
+    val name: String,
+    val ip: String,
+    val ms: Long?,
+    val successes: Int = 0,
+    val attempts: Int = 0
+)
+
+private data class MonitorSnapshot(
+    val tcp50: Long?,
+    val tcp95: Long?,
+    val dns50: Long?,
+    val dns95: Long?,
+    val tcpDeltaMedian: Long?,
+    val tcpFailureRate: Int,
+    val dnsFailureRate: Int
+)
 
 class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
@@ -36,12 +53,14 @@ class MainActivity : Activity() {
     private val monitorExecutor = Executors.newSingleThreadScheduledExecutor()
     private val routeExecutor = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var routeCheckTask: ScheduledFuture<*>? = null
-    @Volatile private var previousTunCounters: Pair<Long, Long>? = null
+    @Volatile private var previousTunCounters: Triple<Long, Long, Long>? = null
     @Volatile private var monitorTask: ScheduledFuture<*>? = null
+    @Volatile private var latestTunRate = "TUN rate: waiting for counters"
     private val monitorLock = Any()
     private val monitorSuccess = ArrayDeque<Boolean>()
-    private var lastMonitorRtt: Long? = null
-    private var jitterEstimate = 0.0
+    private val udpDnsSuccess = ArrayDeque<Boolean>()
+    private val tcpSamples = ArrayDeque<Long>()
+    private val udpDnsSamples = ArrayDeque<Long>()
     private lateinit var state: TextView
     private lateinit var dns: TextView
     private lateinit var tcp: TextView
@@ -51,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var radar: Radar
     private lateinit var start: Button
     private var engineActive = false
+    private var engineStartingUi = false
     private var receiverRegistered = false
     private var bestDnsIp = "1.1.1.1"
     private val vpnRequestCode = 7102
@@ -61,6 +81,7 @@ class MainActivity : Activity() {
             when {
                 value == "ENGINE_STARTED" || value == "ACTIVE" -> {
                     engineActive = true
+                    engineStartingUi = false
                     state.text = "VPN STARTED / TRAFFIC UNVERIFIED"
                     start.text = "STOP ENGINE"
                     start.isEnabled = true
@@ -70,7 +91,7 @@ class MainActivity : Activity() {
                         intent?.getStringExtra(VpnEngineService.EXTRA_MTU_STATUS).orEmpty()
 
                     if (appliedMtu > 0) {
-                        mtu.text = "TUN MTU applied: $appliedMtu bytes\\n$mtuStatus"
+                        mtu.text = "TUN MTU applied: $appliedMtu bytes\n$mtuStatus"
                         addLog("TUN MTU applied by Android VPN Builder: $appliedMtu")
                         addLog(mtuStatus)
                     }
@@ -80,11 +101,14 @@ class MainActivity : Activity() {
                     startVpnRouteVerification()
                 }
                 value == "STARTING" -> {
+                    engineStartingUi = true
                     state.text = "STARTING REAL VPN ENGINE..."
-                    start.isEnabled = false
+                    start.text = "CANCEL / STOP"
+                    start.isEnabled = true
                 }
                 value.startsWith("ERROR") -> {
                     engineActive = false
+                    engineStartingUi = false
                     state.text = value
                     start.text = "RETRY ENGINE"
                     start.isEnabled = true
@@ -94,6 +118,7 @@ class MainActivity : Activity() {
                 }
                 value == "STOPPED" -> {
                     engineActive = false
+                    engineStartingUi = false
                     state.text = "ENGINE STOPPED"
                     start.text = "START ADAPTIVE SCAN"
                     start.isEnabled = true
@@ -202,7 +227,7 @@ class MainActivity : Activity() {
             text = "START ADAPTIVE SCAN"
             setTextColor(Color.BLACK)
             setBackgroundColor(GREEN)
-            setOnClickListener { if (engineActive) stopEngine() else runDiagnostics() }
+            setOnClickListener { if (engineActive || engineStartingUi) stopEngine() else runDiagnostics() }
         }
         right.addView(start, LinearLayout.LayoutParams(-1, d(48)))
 
@@ -245,70 +270,163 @@ class MainActivity : Activity() {
             val results = dnsTests()
             val tcpResult = tcpTest()
             runOnUiThread {
-                val best = results.filter { it.ms != null }.minByOrNull { it.ms!! }
+                val best = results.filter { it.ms != null }
+                    .sortedWith(compareByDescending<Result> { it.successes }
+                        .thenBy { it.ms ?: Long.MAX_VALUE })
+                    .firstOrNull()
                 bestDnsIp = best?.ip ?: "1.1.1.1"
-                dns.text = best?.let { "${it.name}\n${it.ms} ms  •  ${it.ip}" }
-                    ?: "No valid DNS response; using Cloudflare fallback"
+                dns.text = best?.let {
+                    "${it.name}\nMedian ${it.ms} ms • ${it.successes}/${it.attempts} OK\n${it.ip}"
+                } ?: "No valid DNS response; using Cloudflare fallback"
                 tcp.text = tcpResult
                 radar.scanning = false
                 radar.invalidate()
                 start.isEnabled = true
-                addLog(best?.let { "Selected DNS: ${it.name} (${it.ms} ms average)" }
-                    ?: "DNS tests failed; using fallback 1.1.1.1.")
+                addLog(best?.let {
+                    "Selected DNS: ${it.name} (median ${it.ms} ms, ${it.successes}/${it.attempts} valid)"
+                } ?: "DNS tests failed; using fallback 1.1.1.1.")
                 addLog("TCP connect baseline (not game ping): $tcpResult")
-                addLog("Tunnel MTU uses a conservative network-aware cap; true path-MTU probing is unavailable without a reliable probe endpoint.")
+                addLog("MTU uses IPv4 ICMP DF estimation when available; this is not game UDP path MTU.")
                 addLog("DNS/TCP measurements are connectivity checks, not in-game ping.")
                 requestVpnPermission()
             }
         }
     }
 
-    // TCP handshakes are a network stability baseline, not ICMP packet loss
-    // and not the Call of Duty in-game ping.
+    // TCP and UDP-DNS probes are diagnostic baselines, NOT game-server ping.
+    // Delta between TCP samples is explicitly not labelled as UDP jitter.
     private fun startNetworkMonitor() {
         if (monitorTask?.isCancelled == false && monitorTask?.isDone == false) return
+
         synchronized(monitorLock) {
             monitorSuccess.clear()
-            lastMonitorRtt = null
-            jitterEstimate = 0.0
+            udpDnsSuccess.clear()
+            tcpSamples.clear()
+            udpDnsSamples.clear()
+            latestTunRate = "TUN rate: waiting for counters"
         }
-        monitor.text = "Sampling network stability…"
+
+        monitor.text = "Sampling TCP + UDP-DNS stability..."
         monitorTask = monitorExecutor.scheduleWithFixedDelay({
             val targets = listOf("1.1.1.1", "8.8.8.8")
             val results = targets.map { host -> tcpProbe(host, 443) }
-            val successes = results.filterNotNull()
-            val rtt = if (successes.isEmpty()) null else successes.average().toLong()
+            val cycleRtt = results.filterNotNull()
+                .takeIf { it.isNotEmpty() }?.average()?.toLong()
+            val udpDns = udpDnsProbe(bestDnsIp)
+
             val snapshot = synchronized(monitorLock) {
-                results.forEach { monitorSuccess.addLast(it != null) }
+                results.forEach { value -> monitorSuccess.addLast(value != null) }
+                udpDnsSuccess.addLast(udpDns != null)
+                if (cycleRtt != null) tcpSamples.addLast(cycleRtt)
+                if (udpDns != null) udpDnsSamples.addLast(udpDns)
+
                 while (monitorSuccess.size > 24) monitorSuccess.removeFirst()
-                if (rtt != null) {
-                    lastMonitorRtt?.let { previous ->
-                        val delta = kotlin.math.abs(rtt - previous).toDouble()
-                        jitterEstimate = if (jitterEstimate == 0.0) delta else (jitterEstimate * 0.7 + delta * 0.3)
-                    }
-                    lastMonitorRtt = rtt
-                }
-                val failures = monitorSuccess.count { !it }
-                val failRate = if (monitorSuccess.isEmpty()) 0 else failures * 100 / monitorSuccess.size
-                Triple(rtt, failRate, jitterEstimate.toLong())
+                while (udpDnsSuccess.size > 24) udpDnsSuccess.removeFirst()
+                while (tcpSamples.size > 48) tcpSamples.removeFirst()
+                while (udpDnsSamples.size > 24) udpDnsSamples.removeFirst()
+
+                val tcpValues = tcpSamples.toList()
+                val dnsValues = udpDnsSamples.toList()
+                val deltas = if (tcpValues.size >= 2) {
+                    tcpValues.zipWithNext { a, b -> kotlin.math.abs(b - a) }
+                } else emptyList()
+
+                val tcpFailures = monitorSuccess.count { !it }
+                val dnsFailures = udpDnsSuccess.count { !it }
+                MonitorSnapshot(
+                    tcp50 = median(tcpValues),
+                    tcp95 = percentile(tcpValues, 0.95),
+                    dns50 = median(dnsValues),
+                    dns95 = percentile(dnsValues, 0.95),
+                    tcpDeltaMedian = median(deltas),
+                    tcpFailureRate = if (monitorSuccess.isEmpty()) 0
+                        else tcpFailures * 100 / monitorSuccess.size,
+                    dnsFailureRate = if (udpDnsSuccess.isEmpty()) 0
+                        else dnsFailures * 100 / udpDnsSuccess.size
+                )
             }
+
             runOnUiThread {
                 if (engineActive) {
-                    val (value, failRate, delta) = snapshot
-                    monitor.text = if (value == null) {
-                        "TCP probes failing • check network • not game ping"
-                    } else {
-                        "TCP ${value} ms  •  Fail ${failRate}%  •  Δ ~${delta} ms"
+                    monitor.text = buildString {
+                        append("TCP avg p50/p95: ")
+                        append(snapshot.tcp50?.toString() ?: "--")
+                        append("/")
+                        append(snapshot.tcp95?.toString() ?: "--")
+                        append(" ms • TCP fail ")
+                        append(snapshot.tcpFailureRate)
+                        append("%\nUDP-DNS p50/p95: ")
+                        append(snapshot.dns50?.toString() ?: "--")
+                        append("/")
+                        append(snapshot.dns95?.toString() ?: "--")
+                        append(" ms • DNS fail ")
+                        append(snapshot.dnsFailureRate)
+                        append("%\nΔTCP median: ")
+                        append(snapshot.tcpDeltaMedian?.let { "$it ms" } ?: "--")
+                        append(" • ")
+                        append(latestTunRate)
+                        append("\nTCP/UDP-DNS diagnostics • NOT GAME PING/JITTER")
                     }
                 }
             }
         }, 0, 5, TimeUnit.SECONDS)
-        addLog("Stability monitor active: TCP baseline only, not in-game ping.")
+
+        addLog("Monitor active: TCP percentiles + UDP DNS + TUN byte rate; not game ping.")
+    }
+
+    private fun median(values: List<Long>): Long? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val middle = sorted.size / 2
+        return if (sorted.size % 2 == 0) {
+            (sorted[middle - 1] + sorted[middle]) / 2
+        } else sorted[middle]
+    }
+
+    private fun percentile(values: List<Long>, fraction: Double): Long? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val index = kotlin.math.ceil((sorted.size - 1) * fraction)
+            .toInt().coerceIn(0, sorted.lastIndex)
+        return sorted[index]
+    }
+
+    private fun udpDnsProbe(host: String): Long? {
+        return try {
+            val query = dnsQuery()
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 1400
+                val server = InetAddress.getByName(host)
+                socket.connect(server, 53)
+
+                val request = DatagramPacket(query, query.size, server, 53)
+                val started = System.nanoTime()
+                socket.send(request)
+
+                val buffer = ByteArray(1500)
+                val response = DatagramPacket(buffer, buffer.size)
+                socket.receive(response)
+
+                if (!isValidDnsResponse(buffer, response.length)) {
+                    null
+                } else {
+                    (System.nanoTime() - started) / 1_000_000
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun stopNetworkMonitor() {
         monitorTask?.cancel(true)
         monitorTask = null
+        synchronized(monitorLock) {
+            monitorSuccess.clear()
+            udpDnsSuccess.clear()
+            tcpSamples.clear()
+            udpDnsSamples.clear()
+        }
     }
 
     // Checks Android VPN default route and TUN byte counters.
@@ -354,8 +472,9 @@ class MainActivity : Activity() {
                         .readText().trim().toLong()
                 }.getOrNull()
 
+                val now = SystemClock.elapsedRealtime()
                 val current =
-                    if (rx != null && tx != null) rx to tx else null
+                    if (rx != null && tx != null) Triple(rx, tx, now) else null
 
                 val prior = previousTunCounters
 
@@ -364,7 +483,15 @@ class MainActivity : Activity() {
                      current.second > prior.second)
 
                 if (current != null) {
+                    if (prior != null) {
+                        val elapsed = (current.third - prior.third).coerceAtLeast(1L)
+                        val rxRate = (((current.first - prior.first).coerceAtLeast(0L) * 1000L) / elapsed) / 1024L
+                        val txRate = (((current.second - prior.second).coerceAtLeast(0L) * 1000L) / elapsed) / 1024L
+                        latestTunRate = "TUN RX ${rxRate} / TX ${txRate} KB/s"
+                    }
                     previousTunCounters = current
+                } else {
+                    latestTunRate = "TUN counters unavailable"
                 }
 
                 val message = when {
@@ -393,7 +520,7 @@ class MainActivity : Activity() {
 
                         if (iface.isNotBlank()) {
                             mtu.text =
-                                "VPN interface: $iface\nMTU: ${props?.mtu ?: "Unavailable"}"
+                                "VPN interface: $iface\nMTU: ${props?.mtu ?: "Unavailable"}\n$latestTunRate"
                         }
 
                         if (moving) {
@@ -466,11 +593,15 @@ class MainActivity : Activity() {
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
             else startService(intent)
+            engineStartingUi = true
             state.text = "STARTING ENGINE..."
-            start.isEnabled = false
+            start.text = "CANCEL / STOP"
+            start.isEnabled = true
         } catch (e: Exception) {
+            engineStartingUi = false
             state.text = "ENGINE START FAILED"
             addLog("Start error: ${e.message}")
+            start.text = "RETRY ENGINE"
             start.isEnabled = true
         }
     }
@@ -482,12 +613,16 @@ class MainActivity : Activity() {
         try {
             // The Activity is foreground here; deliver STOP without creating a new FGS.
             startService(intent)
+            engineStartingUi = true
             state.text = "STOPPING ENGINE..."
+            start.text = "STOPPING..."
             start.isEnabled = false
             addLog("Explicit stop command sent to VPN service.")
         } catch (e: Exception) {
             addLog("Stop command error: ${e.message}")
+            engineStartingUi = engineActive
             state.text = "STOP REQUEST FAILED"
+            start.text = if (engineActive) "STOP ENGINE" else "RETRY ENGINE"
             start.isEnabled = true
         }
     }
@@ -499,42 +634,46 @@ class MainActivity : Activity() {
             "Quad9" to "9.9.9.9",
             "AdGuard" to "94.140.14.14"
         )
-
+        val attemptsPerProvider = 4
         val futures = providers.map { (name, ip) ->
             dnsExecutor.submit<Result> {
                 val samples = ArrayList<Long>()
-                repeat(2) {
+                repeat(attemptsPerProvider) {
                     try {
                         val query = dnsQuery()
                         DatagramSocket().use { socket ->
-                            socket.soTimeout = 1200
+                            socket.soTimeout = 900
                             val server = InetAddress.getByName(ip)
                             socket.connect(server, 53)
                             val request = DatagramPacket(query, query.size, server, 53)
                             val started = System.nanoTime()
                             socket.send(request)
-
                             val buffer = ByteArray(1500)
                             val response = DatagramPacket(buffer, buffer.size)
                             socket.receive(response)
-
                             if (isValidDnsResponse(buffer, response.length)) {
                                 samples.add((System.nanoTime() - started) / 1_000_000)
                             }
                         }
                     } catch (_: Exception) {
+                        // Timeouts and invalid replies count as failed attempts.
                     }
                 }
-                val average = if (samples.isEmpty()) null else samples.average().toLong()
-                Result(name, ip, average)
+                Result(
+                    name = name,
+                    ip = ip,
+                    ms = median(samples),
+                    successes = samples.size,
+                    attempts = attemptsPerProvider
+                )
             }
         }
 
         return futures.mapIndexed { index, future ->
             try {
-                future.get(2800, TimeUnit.MILLISECONDS)
+                future.get(4600, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
-                Result(providers[index].first, providers[index].second, null)
+                Result(providers[index].first, providers[index].second, null, 0, attemptsPerProvider)
             }
         }
     }
@@ -550,9 +689,11 @@ class MainActivity : Activity() {
         val questions = u16(4)
         val answers = u16(6)
         val isResponse = (flags and 0x8000) != 0
+        val standardQuery = (flags and 0x7800) == 0
+        val isTruncated = (flags and 0x0200) != 0
         val responseCode = flags and 0x000f
-        return id == 0x5121 && isResponse && responseCode == 0 &&
-            questions >= 1 && answers >= 1
+        return id == 0x5121 && isResponse && standardQuery && !isTruncated &&
+            responseCode == 0 && questions >= 1 && answers >= 1
     }
 
     private fun dnsQuery(): ByteArray {

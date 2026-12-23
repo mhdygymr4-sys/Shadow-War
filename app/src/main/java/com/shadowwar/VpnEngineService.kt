@@ -20,6 +20,7 @@ import java.net.InetAddress
 import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.util.Collections
+import java.util.concurrent.CancellationException
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -57,6 +58,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     @Volatile private var startupStage = "Service startup"
     @Volatile private var engineStarting = false
+    private val lifecycleLock = Any()
+    private var startupThread: Thread? = null
     private var commandServer: CommandServer? = null
     private var tunnel: ParcelFileDescriptor? = null
     @Volatile private var stopRequested = false
@@ -76,18 +79,20 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopEngine()
+            requestStopEngine()
             return START_NOT_STICKY
         }
 
-        if (engineStarting || commandServer != null) {
-            Log.w(TAG, "Ignoring duplicate engine start request")
-            publish(if (engineStarting) "STARTING" else "ENGINE_STARTED")
-            return START_NOT_STICKY
+        synchronized(lifecycleLock) {
+            if (engineStarting || commandServer != null) {
+                Log.w(TAG, "Ignoring duplicate engine start request")
+                publish(if (engineStarting) "STARTING" else "ENGINE_STARTED")
+                return START_NOT_STICKY
+            }
+            stopRequested = false
+            engineStarting = true
+            dnsAddress = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
         }
-
-        stopRequested = false
-        dnsAddress = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
 
         // Capture a validated physical underlay before establishing this VPN.
         underlyingNetwork = findPhysicalNetwork()
@@ -96,42 +101,59 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             "Physical underlay=${underlyingNetwork}, " +
                 "ipv6=${hasUsableIPv6()}, mtu=${reportedUnderlayMtu()}"
         )
-        engineStarting = true
 
         try {
             startupStage = "startForeground"
             startForeground(NOTIFICATION_ID, buildNotification("Starting engine…"))
         } catch (t: Throwable) {
             recordFailure("startForeground", t)
-            engineStarting = false
+            finishStop(publishStopped = false)
             publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
-            stopSelf()
             return START_NOT_STICKY
         }
 
         publish("STARTING")
-
-        Thread({
+        val worker = Thread({
             try {
                 startupStage = "Libbox startup"
                 startEngine()
-                engineStarting = false
-                if (stopRequested) {
-                    Log.i(TAG, "Startup completed after stop request; closing engine")
-                    stopEngine()
-                } else {
-                    publish("ENGINE_STARTED")
-                    updateNotification("Engine active • all-device routing")
+                val stopped = synchronized(lifecycleLock) {
+                    if (stopRequested) {
+                        true
+                    } else {
+                        engineStarting = false
+                        startupThread = null
+                        publish("ENGINE_STARTED")
+                        updateNotification("Engine active • all-device routing")
+                        false
+                    }
                 }
+                if (stopped) finishStop()
             } catch (t: Throwable) {
-                engineStarting = false
-                recordFailure(startupStage, t)
-                stopEngine()
-                publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                val stopping = synchronized(lifecycleLock) {
+                    engineStarting = false
+                    startupThread = null
+                    stopRequested
+                }
+                if (stopping || t is CancellationException || t is InterruptedException) {
+                    Log.i(TAG, "Engine startup cancelled by stop request")
+                    finishStop()
+                } else {
+                    recordFailure(startupStage, t)
+                    finishStop(publishStopped = false)
+                    publish("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                }
             }
-        }, "ShadowWar-Engine").start()
-
+        }, "ShadowWar-Engine")
+        synchronized(lifecycleLock) { startupThread = worker }
+        worker.start()
         return START_NOT_STICKY
+    }
+
+    private fun ensureNotStopping() {
+        if (stopRequested || Thread.currentThread().isInterrupted) {
+            throw CancellationException("Engine startup cancelled")
+        }
     }
 
     private fun isPhysicalInternet(network: Network?): Boolean {
@@ -257,19 +279,24 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun startEngine() {
         markStage("Engine initialization")
+        ensureNotStopping()
         setupLibboxOnce()
+        ensureNotStopping()
 
         val underlayMtu = reportedUnderlayMtu()
         val probe = MtuProbe.findPathMtu(underlayMtu)
+        ensureNotStopping()
         val fallbackMtu = recommendedTunnelMtu()
+        val ipv6Available = hasUsableIPv6()
 
-        val ipv6Enabled =
-            hasUsableIPv6() && (probe.mtu ?: fallbackMtu) >= 1280
-
+        // The probe is IPv4 ICMP only. A confirmed IPv4 path below 1280 cannot
+        // safely carry IPv6 on this shared TUN MTU, so disable TUN IPv6 in that case.
+        // If probing is unavailable, stay at the conservative 1280-byte ceiling.
+        val ipv6Enabled = ipv6Available && (probe.mtu == null || probe.mtu >= 1280)
         val mtu = when {
-            probe.mtu == null -> fallbackMtu
-            ipv6Enabled -> maxOf(1280, probe.mtu)
-            else -> probe.mtu
+            probe.mtu == null -> fallbackMtu.coerceAtMost(1280)
+            ipv6Enabled -> 1280
+            else -> probe.mtu.coerceIn(576, 1500)
         }
 
         mtuProbeStatus = probe.detail
@@ -329,20 +356,32 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
         Log.i(TAG, "Applying tunnel MTU=$mtu, IPv6=$ipv6Enabled, DNS=$dnsAddress")
         markStage("Libbox.checkConfig")
+        ensureNotStopping()
         Libbox.checkConfig(config)
+        ensureNotStopping()
 
         markStage("Libbox.newCommandServer")
         val server = Libbox.newCommandServer(this, this)
-        commandServer = server
+        synchronized(lifecycleLock) {
+            if (stopRequested) {
+                try { server.close() } catch (_: Exception) {}
+                throw CancellationException("Stopped before command server start")
+            }
+            commandServer = server
+        }
 
         markStage("CommandServer.start")
+        ensureNotStopping()
         server.start()
 
         markStage("CommandServer.startOrReloadService")
+        ensureNotStopping()
         server.startOrReloadService(config, OverrideOptions())
+        ensureNotStopping()
 
         markStage("Network monitor registration")
         registerNetworkMonitor()
+        ensureNotStopping()
 
         markStage("Engine ready")
     }
@@ -376,9 +415,18 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 } catch (_: Exception) {}
             }
         }
-        networkCallback = callback
+        ensureNotStopping()
         try {
             connectivity.registerDefaultNetworkCallback(callback)
+            synchronized(lifecycleLock) {
+                if (stopRequested) {
+                    try { connectivity.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+                    throw CancellationException("Stopped during network callback registration")
+                }
+                networkCallback = callback
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Network monitor unavailable", e)
         }
@@ -386,7 +434,9 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun openTun(options: TunOptions): Int {
         markStage("openTun.enter")
-        tunnel?.close()
+        ensureNotStopping()
+        try { tunnel?.close() } catch (_: Exception) {}
+        tunnel = null
         val requestedMtu = options.getMTU().coerceIn(576, 1500)
         val builder = Builder()
             .setSession("Shadow War")
@@ -440,7 +490,13 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         val descriptor = builder.establish()
             ?: throw IllegalStateException("Android could not establish VPN interface")
 
-        tunnel = descriptor
+        synchronized(lifecycleLock) {
+            if (stopRequested) {
+                try { descriptor.close() } catch (_: Exception) {}
+                throw CancellationException("Stopped while establishing TUN")
+            }
+            tunnel = descriptor
+        }
         Log.i(TAG, "Android VPN interface established; MTU=$requestedMtu")
         return descriptor.fd
     }
@@ -608,7 +664,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun serviceReload() {}
     override fun serviceStop() {
-        stopEngine()
+        requestStopEngine()
     }
     override fun setSystemProxyEnabled(enabled: Boolean) {}
     override fun triggerNativeCrash() {
@@ -632,32 +688,65 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun stopEngine() {
-        stopRequested = true
-        engineStarting = false
-        try {
-            commandServer?.closeService()
-        } catch (e: Exception) {
+    private fun requestStopEngine() {
+        val worker: Thread?
+        val server: CommandServer?
+        val descriptor: ParcelFileDescriptor?
+        val callback: ConnectivityManager.NetworkCallback?
+        val startupInProgress: Boolean
+        synchronized(lifecycleLock) {
+            if (stopRequested) return
+            stopRequested = true
+            startupInProgress = engineStarting
+            worker = startupThread
+            server = commandServer
+            commandServer = null
+            descriptor = tunnel
+            tunnel = null
+            callback = networkCallback
+            networkCallback = null
+        }
+
+        try { worker?.interrupt() } catch (_: Exception) {}
+        closeResources(server, descriptor, callback)
+        if (!startupInProgress) finishStop()
+        else Log.i(TAG, "Stop requested; waiting for startup worker to unwind")
+    }
+
+    private fun finishStop(publishStopped: Boolean = true) {
+        val server: CommandServer?
+        val descriptor: ParcelFileDescriptor?
+        val callback: ConnectivityManager.NetworkCallback?
+        synchronized(lifecycleLock) {
+            stopRequested = true
+            engineStarting = false
+            startupThread = null
+            server = commandServer
+            commandServer = null
+            descriptor = tunnel
+            tunnel = null
+            callback = networkCallback
+            networkCallback = null
+        }
+        closeResources(server, descriptor, callback)
+        if (publishStopped) publish("STOPPED")
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        stopSelf()
+    }
+
+    private fun closeResources(
+        server: CommandServer?,
+        descriptor: ParcelFileDescriptor?,
+        callback: ConnectivityManager.NetworkCallback?
+    ) {
+        try { server?.closeService() } catch (e: Exception) {
             Log.w(TAG, "Engine close error", e)
         }
-        try {
-            commandServer?.close()
-        } catch (_: Exception) {}
-        commandServer = null
-
-        try {
-            tunnel?.close()
-        } catch (_: Exception) {}
-        tunnel = null
-
-        networkCallback?.let {
+        try { server?.close() } catch (_: Exception) {}
+        try { descriptor?.close() } catch (_: Exception) {}
+        callback?.let {
             try { connectivity.unregisterNetworkCallback(it) } catch (_: Exception) {}
         }
-        networkCallback = null
-
-        publish("STOPPED")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     private fun publish(state: String) {
@@ -716,17 +805,25 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onRevoke() {
         Log.w(TAG, "VPN permission revoked by system/user")
-        stopEngine()
+        requestStopEngine()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        try { commandServer?.closeService() } catch (_: Exception) {}
-        try { commandServer?.close() } catch (_: Exception) {}
-        try { tunnel?.close() } catch (_: Exception) {}
-        networkCallback?.let {
-            try { connectivity.unregisterNetworkCallback(it) } catch (_: Exception) {}
+        val server: CommandServer?
+        val descriptor: ParcelFileDescriptor?
+        val callback: ConnectivityManager.NetworkCallback?
+        synchronized(lifecycleLock) {
+            stopRequested = true
+            startupThread?.interrupt()
+            server = commandServer
+            commandServer = null
+            descriptor = tunnel
+            tunnel = null
+            callback = networkCallback
+            networkCallback = null
         }
+        closeResources(server, descriptor, callback)
         super.onDestroy()
     }
 }

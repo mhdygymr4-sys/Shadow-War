@@ -319,7 +319,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             else -> probe.mtu.coerceIn(576, 1500)
         }
 
-        mtuProbeStatus = probe.detail
+        mtuProbeStatus = "Probe MTU: ${probe.mtu?.let { "$it bytes" } ?: "not confirmed; fallback used"}\nApplied TUN MTU: $mtu bytes\n${probe.detail}"
         Log.i(
             TAG,
             "MTU decision: underlay=$underlayMtu, " +

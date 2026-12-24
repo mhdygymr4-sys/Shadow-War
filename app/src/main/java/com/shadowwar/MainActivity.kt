@@ -90,6 +90,7 @@ class MainActivity : Activity() {
     private var receiverRegistered = false
     private var bestDnsIp = "1.1.1.1"
     @Volatile private var appliedTunnelMtuUi = 0
+    @Volatile private var mtuProbeStatusUi = "MTU probe: waiting"
     private var pendingUsageAccess = false
     private lateinit var routingModeText: TextView
     private val vpnRequestCode = 7102
@@ -474,7 +475,7 @@ class MainActivity : Activity() {
             }
             val underlayMtu = lp?.mtu?.toString() ?: "Unavailable"
             mtu.text = if (appliedTunnelMtuUi > 0) {
-                "TUN MTU (service-applied): $appliedTunnelMtuUi bytes\nPhysical underlay: $type • MTU $underlayMtu"
+                "TUN MTU (service-applied): $appliedTunnelMtuUi bytes\nPhysical underlay: $type • MTU $underlayMtu\n$mtuProbeStatusUi"
             } else {
                 "Physical underlay: $type\nUnderlay MTU: $underlayMtu\nTUN MTU: not active"
             }

@@ -86,6 +86,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private val routingExecutor = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var routingTask: ScheduledFuture<*>? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var defaultInterfaceListener: InterfaceUpdateListener? = null
     @Volatile private var underlyingNetwork: Network? = null
     private val connectivity by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -595,16 +596,16 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun registerNetworkMonitor() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (isPhysicalInternet(network)) {
-                    underlyingNetwork = network
-                    Log.i(
-                        TAG,
-                        "Physical network available: ${underlayLinkProperties()?.interfaceName}, " +
-                            "mtu=${reportedUnderlayMtu()}, ipv6=${hasUsableIPv6()}"
-                    )
-                }
+                if (!isPhysicalInternet(network)) return
+                if (underlyingNetwork == network) return
+
+                underlyingNetwork = network
+                Log.i(TAG, "Physical underlay changed: $network")
+                publishDefaultInterface(defaultInterfaceListener)
+
                 try {
                     commandServer?.resetNetwork()
                 } catch (e: Exception) {
@@ -613,15 +614,40 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             override fun onLost(network: Network) {
-                if (network == underlyingNetwork) {
-                    underlyingNetwork = findPhysicalNetwork()
-                    Log.w(TAG, "Physical network changed; new underlay=$underlyingNetwork")
-                }
+                if (network != underlyingNetwork) return
+
+                underlyingNetwork = findPhysicalNetwork()
+                Log.w(TAG, "Physical underlay lost; replacement=$underlyingNetwork")
+                publishDefaultInterface(defaultInterfaceListener)
+
                 try {
                     commandServer?.resetNetwork()
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w(TAG, "Network reset after loss failed", e)
+                }
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: android.net.LinkProperties
+            ) {
+                if (network != underlyingNetwork) return
+
+                Log.i(
+                    TAG,
+                    "Physical link properties changed: " +
+                        "${linkProperties.interfaceName}, mtu=${linkProperties.mtu}"
+                )
+                publishDefaultInterface(defaultInterfaceListener)
+
+                try {
+                    commandServer?.resetNetwork()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Network reset after link change failed", e)
+                }
             }
         }
+
         ensureNotStopping()
         try {
             connectivity.registerDefaultNetworkCallback(callback)
@@ -801,24 +827,40 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         return LibboxInterfaces(interfaces)
     }
 
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+    private fun publishDefaultInterface(listener: InterfaceUpdateListener?) {
+        if (listener == null) return
+
         try {
             val network = underlyingNetwork
-            val props = network?.let { connectivity.getLinkProperties(it) }
+            val props = network?.let {
+                try { connectivity.getLinkProperties(it) } catch (_: Exception) { null }
+            }
             val name = props?.interfaceName.orEmpty()
             val index = try {
                 AndroidNetworkInterface.getByName(name)?.index ?: 0
-            } catch (_: Exception) { 0 }
+            } catch (_: Exception) {
+                0
+            }
 
             listener.updateDefaultInterface(name, index, false, false)
             listener.updateNetworkPath(name)
-            Log.i(TAG, "Default physical interface=$name index=$index")
+            Log.i(TAG, "Default interface updated: $name index=$index")
         } catch (e: Exception) {
-            Log.w(TAG, "Initial physical network monitor update failed", e)
+            Log.w(TAG, "Default interface update failed", e)
         }
     }
 
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        defaultInterfaceListener = listener
+        publishDefaultInterface(listener)
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        if (defaultInterfaceListener === listener) {
+            defaultInterfaceListener = null
+        }
+    }
+
     override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
 

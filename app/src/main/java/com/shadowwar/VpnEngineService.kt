@@ -306,17 +306,18 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         val underlayMtu = reportedUnderlayMtu()
         val probe = MtuProbe.findPathMtu(underlayMtu)
         ensureNotStopping()
-        val fallbackMtu = recommendedTunnelMtu()
+        // If probing is inconclusive, use the physical network's reported MTU.
+        // This is a fallback, not a claim that the value passed the probe.
+        val fallbackMtu = underlayMtu.coerceIn(576, 1500)
         val ipv6Available = hasUsableIPv6()
-
-        // IPv6 needs an MTU of at least 1280 bytes, not exactly 1280.
-        // Keep IPv6 only when the measured IPv4 estimate is also >= 1280.
-        // If ICMP probing is inconclusive, retain the conservative fallback.
-        val ipv6Enabled = ipv6Available && (probe.mtu == null || probe.mtu >= 1280)
+        val ipv6Enabled = ipv6Available && (
+            probe.mtu?.let { it >= 1280 } ?: (fallbackMtu >= 1280)
+        )
         val mtu = when {
-            probe.mtu == null -> fallbackMtu.coerceIn(576, 1280)
-            ipv6Enabled -> probe.mtu.coerceIn(1280, 1500)
-            else -> probe.mtu.coerceIn(576, 1500)
+            probe.mtu != null && ipv6Enabled -> probe.mtu.coerceIn(1280, 1500)
+            probe.mtu != null -> probe.mtu.coerceIn(576, 1500)
+            ipv6Enabled -> fallbackMtu.coerceIn(1280, 1500)
+            else -> fallbackMtu
         }
 
         mtuProbeStatus = "Probe MTU: ${probe.mtu?.let { "$it bytes" } ?: "not confirmed; fallback used"}\nApplied TUN MTU: $mtu bytes\n${probe.detail}"

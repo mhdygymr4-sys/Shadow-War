@@ -2,7 +2,7 @@ name: Shadow War Build
 
 on:
   push:
-    branches: [shadowwar-x]
+    branches: [shadowwar-x, shadowwar-x-engine-tune-20261224-154452]
   workflow_dispatch:
 
 permissions:

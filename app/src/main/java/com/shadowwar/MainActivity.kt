@@ -199,78 +199,76 @@ class MainActivity : Activity() {
     }
 
     private fun createUi() {
-        val frame = FrameLayout(this)
-
-        val backgroundImage = ImageView(this).apply {
-            setImageResource(R.drawable.shadowwar_dashboard)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = "Shadow War dashboard background"
-        }
-        frame.addView(
-            backgroundImage,
-            FrameLayout.LayoutParams(-1, -1)
-        )
-
-        val shade = View(this).apply {
+        val frame = FrameLayout(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0x66030B18, 0x55030B18, 0x99030B18.toInt())
+                intArrayOf(
+                    0xFF040914.toInt(),
+                    0xFF0A192B.toInt(),
+                    0xFF07111F.toInt()
+                )
             )
         }
-        frame.addView(shade, FrameLayout.LayoutParams(-1, -1))
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(d(13), d(10), d(13), d(10))
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(d(18), d(12), d(18), d(12))
         }
 
-        // ستون چپ: هویت و حالت مسیریابی
+        // LEFT: identity and routing information
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        left.addView(label("SHADOW WAR", 25f, WHITE, true))
         left.addView(
-            label("SHADOW WAR", 23f, GREEN, true)
-        )
-        left.addView(
-            label("COMMAND ENGINE  /  ADAPTIVE NETWORK", 9f, MUTED, true)
+            label("ADAPTIVE NETWORK ENGINE", 9f, GREEN, true)
         )
 
-        val selector = glass()
-        selector.addView(label("ROUTING MODE", 10f, GREEN, true))
-        selector.addView(
-            label("FOREGROUND APP ROUTING", 15f, WHITE, true)
+        val accent = View(this).apply {
+            setBackgroundColor(0xFF69D8FF.toInt())
+        }
+        val accentParams = LinearLayout.LayoutParams(d(48), d(2))
+        accentParams.topMargin = d(13)
+        accentParams.bottomMargin = d(13)
+        left.addView(accent, accentParams)
+
+        val routeCard = glass()
+        routeCard.addView(label("ROUTING MODE", 10f, GREEN, true))
+        routeCard.addView(
+            label("FOREGROUND APP", 15f, WHITE, true)
         )
-        routingModeText = label("Waiting for active app…", 10f, MUTED)
-        selector.addView(routingModeText)
-
-        val routeHint = label(
-            "Automatic foreground application detection",
-            9f, MUTED
+        routingModeText = label(
+            "Waiting for active app…", 10f, MUTED
         )
-        selector.addView(routeHint)
+        routeCard.addView(routingModeText)
 
-        val selectorParams = LinearLayout.LayoutParams(-1, -2)
-        selectorParams.topMargin = d(18)
-        left.addView(selector, selectorParams)
+        val routeParams = LinearLayout.LayoutParams(-1, -2)
+        left.addView(routeCard, routeParams)
 
-        left.addView(
-            label("NETWORK CONTROL  •  ANDROID API 28+", 9f, MUTED, true)
-        )
+        val infoCard = glass()
+        val infoParams = LinearLayout.LayoutParams(-1, -2)
+        infoParams.topMargin = d(10)
+        infoCard.addView(label("SYSTEM", 10f, GREEN, true))
+        infoCard.addView(label("ANDROID API 28+", 11f, WHITE))
+        infoCard.addView(label("ARM64 ENGINE", 10f, MUTED))
+        left.addView(infoCard, infoParams)
 
-        // ستون مرکزی: رادار
+        // CENTER: radar
         val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
         }
 
         center.addView(
-            label("NETWORK SCANNER", 12f, GREEN, true)
+            label("NETWORK SCANNER", 13f, GREEN, true)
         )
 
-        radar = Radar(this)
+        radar = Radar(this).apply {
+            minimumHeight = d(160)
+        }
         center.addView(
             radar,
             LinearLayout.LayoutParams(-1, 0, 1f)
@@ -280,60 +278,67 @@ class MainActivity : Activity() {
             label("LIVE DIAGNOSTIC RADAR", 9f, MUTED, true)
         )
 
-        // ستون راست: وضعیت، تست‌ها، مانیتور و کنترل
+        // RIGHT: status, diagnostics, monitor and controls
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
         val status = glass()
-        status.addView(label("ENGINE STATUS", 10f, GREEN, true))
+        status.addView(label("ENGINE STATUS", 9f, GREEN, true))
         state = label("STANDBY / WAITING", 14f, WHITE, true)
         status.addView(state)
-        right.addView(status, LinearLayout.LayoutParams(-1, d(66)))
+        right.addView(
+            status,
+            LinearLayout.LayoutParams(-1, d(57))
+        )
 
-        val row = LinearLayout(this).apply {
+        val metrics = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        val a = glass()
-        a.addView(label("DNS ANALYSIS", 10f, GREEN, true))
+        val dnsCard = glass()
+        dnsCard.addView(label("DNS ANALYSIS", 9f, GREEN, true))
         dns = label("Not tested", 10f, WHITE)
-        a.addView(dns)
-        row.addView(a, LinearLayout.LayoutParams(0, d(88), 1f))
+        dnsCard.addView(dns)
+        metrics.addView(
+            dnsCard,
+            LinearLayout.LayoutParams(0, d(76), 1f)
+        )
 
-        val b = glass()
-        b.addView(label("TCP CONNECT", 10f, GREEN, true))
+        val tcpCard = glass()
+        tcpCard.addView(label("TCP CONNECT", 9f, GREEN, true))
         tcp = label("Not tested", 10f, WHITE)
-        b.addView(tcp)
-        val bp = LinearLayout.LayoutParams(0, d(88), 1f)
-        bp.marginStart = d(7)
-        row.addView(b, bp)
+        tcpCard.addView(tcp)
+        val tcpParams = LinearLayout.LayoutParams(0, d(76), 1f)
+        tcpParams.marginStart = d(7)
+        metrics.addView(tcpCard, tcpParams)
 
-        val rowParams = LinearLayout.LayoutParams(-1, d(88))
-        rowParams.topMargin = d(7)
-        right.addView(row, rowParams)
+        val metricsParams = LinearLayout.LayoutParams(-1, d(76))
+        metricsParams.topMargin = d(7)
+        right.addView(metrics, metricsParams)
 
-        val net = glass()
-        net.addView(label("NETWORK INTELLIGENCE", 10f, GREEN, true))
+        val networkCard = glass()
+        networkCard.addView(
+            label("NETWORK INTELLIGENCE", 9f, GREEN, true)
+        )
         mtu = label("Reading interface…", 10f, WHITE)
-        net.addView(mtu)
+        networkCard.addView(mtu)
         monitor = label(
             "Monitor idle • start engine to measure",
             9f, MUTED
         )
-        net.addView(monitor)
+        networkCard.addView(monitor)
 
-        val netParams = LinearLayout.LayoutParams(-1, d(112))
-        netParams.topMargin = d(7)
-        right.addView(net, netParams)
+        val networkParams = LinearLayout.LayoutParams(-1, d(88))
+        networkParams.topMargin = d(7)
+        right.addView(networkCard, networkParams)
 
         val logs = glass()
-        logs.addView(label("LIVE SYSTEM LOG", 10f, GREEN, true))
+        logs.addView(label("LIVE SYSTEM LOG", 9f, GREEN, true))
         log = label(
             "System initialized.\nAwaiting diagnostics.",
             9f, MUTED
         )
-        log.setPadding(0, d(3), 0, 0)
         logs.addView(log)
 
         val logParams = LinearLayout.LayoutParams(-1, 0, 1f)
@@ -348,9 +353,12 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xFF69D8FF.toInt(), 0xFFB4EEFF.toInt())
+                intArrayOf(
+                    0xFF55CFFF.toInt(),
+                    0xFFB4EEFF.toInt()
+                )
             ).apply {
-                cornerRadius = d(12).toFloat()
+                cornerRadius = d(11).toFloat()
             }
             setOnClickListener {
                 if (engineActive || engineStartingUi) {
@@ -361,25 +369,22 @@ class MainActivity : Activity() {
             }
         }
 
-        val buttonParams = LinearLayout.LayoutParams(-1, d(45))
+        val buttonParams = LinearLayout.LayoutParams(-1, d(43))
         buttonParams.topMargin = d(7)
         right.addView(start, buttonParams)
 
-        content.addView(
-            left,
-            LinearLayout.LayoutParams(0, -1, 0.88f).apply {
-                marginEnd = d(10)
-            }
-        )
-        content.addView(
-            center,
-            LinearLayout.LayoutParams(0, -1, 1.05f).apply {
-                marginEnd = d(10)
-            }
-        )
+        // Balanced columns with consistent spacing
+        val leftParams = LinearLayout.LayoutParams(0, -1, 0.92f)
+        leftParams.marginEnd = d(12)
+        content.addView(left, leftParams)
+
+        val centerParams = LinearLayout.LayoutParams(0, -1, 1.18f)
+        centerParams.marginEnd = d(12)
+        content.addView(center, centerParams)
+
         content.addView(
             right,
-            LinearLayout.LayoutParams(0, -1, 1.15f)
+            LinearLayout.LayoutParams(0, -1, 1.12f)
         )
 
         frame.addView(

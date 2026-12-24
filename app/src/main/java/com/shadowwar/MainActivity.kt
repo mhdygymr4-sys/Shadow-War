@@ -88,6 +88,7 @@ class MainActivity : Activity() {
     private var engineStartingUi = false
     private var receiverRegistered = false
     private var bestDnsIp = "1.1.1.1"
+    @Volatile private var appliedTunnelMtuUi = 0
     private var pendingUsageAccess = false
     private lateinit var routingModeText: TextView
     private val vpnRequestCode = 7102
@@ -108,7 +109,8 @@ class MainActivity : Activity() {
                         intent?.getStringExtra(VpnEngineService.EXTRA_MTU_STATUS).orEmpty()
 
                     if (appliedMtu > 0) {
-                        mtu.text = "TUN MTU applied: $appliedMtu bytes\n$mtuStatus"
+                        appliedTunnelMtuUi = appliedMtu
+                        mtu.text = "TUN MTU (applied): $appliedMtu bytes\n$mtuStatus"
                         addLog("TUN MTU applied by Android VPN Builder: $appliedMtu")
                         addLog(mtuStatus)
                     }
@@ -141,6 +143,7 @@ class MainActivity : Activity() {
                     addLog(value)
                 }
                 value == "STOPPED" -> {
+                    appliedTunnelMtuUi = 0
                     engineActive = false
                     engineStartingUi = false
                     state.text = "ENGINE STOPPED"
@@ -419,15 +422,24 @@ class MainActivity : Activity() {
     private fun showNetwork() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val n = cm.activeNetwork
-            val caps = n?.let { cm.getNetworkCapabilities(it) }
-            val lp = n?.let { cm.getLinkProperties(it) }
+            val physical = cm.allNetworks.firstOrNull { network ->
+                cm.getNetworkCapabilities(network)?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN
+                ) != true
+            }
+            val caps = physical?.let { cm.getNetworkCapabilities(it) }
+            val lp = physical?.let { cm.getLinkProperties(it) }
             val type = when {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Mobile"
                 else -> "Unknown"
             }
-            mtu.text = "Underlay: $type\nPre-VPN interface MTU: ${lp?.mtu ?: "Unavailable"}"
+            val underlayMtu = lp?.mtu?.toString() ?: "Unavailable"
+            mtu.text = if (appliedTunnelMtuUi > 0) {
+                "TUN MTU (applied): $appliedTunnelMtuUi bytes\nPhysical underlay: $type • MTU $underlayMtu"
+            } else {
+                "Physical underlay: $type\nUnderlay MTU: $underlayMtu\nTUN MTU: not active"
+            }
         } catch (_: Exception) {
             mtu.text = "Network information unavailable"
         }
@@ -856,8 +868,13 @@ class MainActivity : Activity() {
                         state.text = message
 
                         if (iface.isNotBlank()) {
+                            val applied = if (appliedTunnelMtuUi > 0) {
+                                "$appliedTunnelMtuUi bytes"
+                            } else {
+                                "Awaiting service confirmation"
+                            }
                             mtu.text =
-                                "VPN interface: $iface\nMTU: ${props?.mtu ?: "Unavailable"}\n$latestTunRate"
+                                "TUN MTU (service-applied): $applied\nVPN interface: $iface • OS MTU: ${props?.mtu ?: "Unavailable"}\n$latestTunRate"
                         }
 
                         if (statusChanged) {

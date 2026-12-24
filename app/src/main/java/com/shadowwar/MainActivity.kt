@@ -5,6 +5,7 @@ import android.app.AppOpsManager
 import android.provider.Settings
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.Looper
 import android.content.Context
 import android.content.Intent
 import android.graphics.*
@@ -20,6 +21,9 @@ import android.widget.*
 import java.net.*
 import java.io.File
 import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+import java.text.SimpleDateFormat
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -75,6 +79,8 @@ class MainActivity : Activity() {
     private lateinit var mtu: TextView
     private lateinit var monitor: TextView
     private lateinit var log: TextView
+    private lateinit var logScroll: ScrollView
+    private val liveEvents = ArrayDeque<String>()
     private lateinit var radar: Radar
     private lateinit var start: Button
     @Volatile private var activityVisible = false
@@ -202,201 +208,212 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(
-                    0xFF040914.toInt(),
-                    0xFF0A192B.toInt(),
-                    0xFF07111F.toInt()
-                )
+                intArrayOf(0xFF030812.toInt(), 0xFF08182A.toInt(), 0xFF040A14.toInt())
             )
         }
+
+        val rails = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0x332D9CCB, 0x002D9CCB, 0x222D9CCB)
+            )
+        }
+        frame.addView(rails, FrameLayout.LayoutParams(-1, d(3), Gravity.TOP))
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(d(18), d(12), d(18), d(12))
+            setPadding(d(14), d(9), d(14), d(9))
         }
 
-        // LEFT: identity and routing information
+        // LEFT: identity, routing and actual live event stream.
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
         }
+        left.addView(label("SHADOW WAR", 23f, WHITE, true))
+        left.addView(label("ADAPTIVE NETWORK SYSTEM", 8f, GREEN, true))
 
-        left.addView(label("SHADOW WAR", 25f, WHITE, true))
-        left.addView(
-            label("ADAPTIVE NETWORK ENGINE", 9f, GREEN, true)
-        )
-
-        val accent = View(this).apply {
-            setBackgroundColor(0xFF69D8FF.toInt())
-        }
-        val accentParams = LinearLayout.LayoutParams(d(48), d(2))
-        accentParams.topMargin = d(13)
-        accentParams.bottomMargin = d(13)
+        val accent = View(this).apply { setBackgroundColor(GREEN) }
+        val accentParams = LinearLayout.LayoutParams(d(42), d(2))
+        accentParams.topMargin = d(7)
+        accentParams.bottomMargin = d(7)
         left.addView(accent, accentParams)
 
         val routeCard = glass()
-        routeCard.addView(label("ROUTING MODE", 10f, GREEN, true))
-        routeCard.addView(
-            label("FOREGROUND APP", 15f, WHITE, true)
-        )
-        routingModeText = label(
-            "Waiting for active app…", 10f, MUTED
-        )
+        routeCard.addView(label("ACTIVE ROUTING", 8f, GREEN, true))
+        routeCard.addView(label("FOREGROUND APP", 12f, WHITE, true))
+        routingModeText = label("Waiting for active app…", 9f, MUTED)
         routeCard.addView(routingModeText)
+        left.addView(routeCard, LinearLayout.LayoutParams(-1, -2))
 
-        val routeParams = LinearLayout.LayoutParams(-1, -2)
-        left.addView(routeCard, routeParams)
+        val systemLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(d(10), d(6), d(10), d(6))
+            background = GradientDrawable().apply {
+                setColor(0x66101F32)
+                cornerRadius = d(9).toFloat()
+                setStroke(d(1), 0x553F9CC7)
+            }
+        }
+        systemLine.addView(
+            label("ANDROID 28+", 8f, MUTED, true),
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        systemLine.addView(label("ARM64", 8f, GREEN, true))
+        val systemParams = LinearLayout.LayoutParams(-1, -2)
+        systemParams.topMargin = d(6)
+        left.addView(systemLine, systemParams)
 
-        val infoCard = glass()
-        val infoParams = LinearLayout.LayoutParams(-1, -2)
-        infoParams.topMargin = d(10)
-        infoCard.addView(label("SYSTEM", 10f, GREEN, true))
-        infoCard.addView(label("ANDROID API 28+", 11f, WHITE))
-        infoCard.addView(label("ARM64 ENGINE", 10f, MUTED))
-        left.addView(infoCard, infoParams)
+        val liveCard = glass().apply {
+            setPadding(d(10), d(8), d(10), d(7))
+        }
+        val liveHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val liveDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFF5BE6C4.toInt())
+            }
+        }
+        liveHeader.addView(liveDot, LinearLayout.LayoutParams(d(7), d(7)))
+        val liveTitleParams = LinearLayout.LayoutParams(0, -2, 1f)
+        liveTitleParams.marginStart = d(6)
+        liveHeader.addView(label("LIVE EVENT STREAM", 9f, WHITE, true), liveTitleParams)
+        liveHeader.addView(label("REAL DATA", 7f, GREEN, true))
+        liveCard.addView(liveHeader)
 
-        // CENTER: radar
+        log = label("Waiting for app and network events…", 8f, 0xFFD4E8F5.toInt())
+        log.typeface = Typeface.MONOSPACE
+        log.setLineSpacing(d(2).toFloat(), 1f)
+
+        logScroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(log, ScrollView.LayoutParams(-1, -2))
+        }
+        val feedParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        feedParams.topMargin = d(6)
+        liveCard.addView(logScroll, feedParams)
+
+        val footParams = LinearLayout.LayoutParams(-1, -2)
+        footParams.topMargin = d(5)
+        liveCard.addView(
+            label("ENGINE • ROUTE • DNS • TCP • UDP • TUN", 6.5f, MUTED, true),
+            footParams
+        )
+        val liveParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        liveParams.topMargin = d(7)
+        left.addView(liveCard, liveParams)
+
+        // CENTER: diagnostic radar; it does not pretend to visualize packets.
         val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            setPadding(d(4), d(2), d(4), d(2))
         }
-
+        center.addView(label("NETWORK SCANNER", 12f, GREEN, true))
+        center.addView(label("DEVICE CONNECTIVITY ANALYSIS", 7f, MUTED, true))
+        radar = Radar(this).apply { minimumHeight = d(170) }
+        center.addView(radar, LinearLayout.LayoutParams(-1, 0, 1f))
         center.addView(
-            label("NETWORK SCANNER", 13f, GREEN, true)
+            label("RADAR ANIMATION • NOT LIVE PACKET TRACKING", 7f, MUTED, true)
         )
 
-        radar = Radar(this).apply {
-            minimumHeight = d(160)
-        }
-        center.addView(
-            radar,
-            LinearLayout.LayoutParams(-1, 0, 1f)
-        )
-
-        center.addView(
-            label("LIVE DIAGNOSTIC RADAR", 9f, MUTED, true)
-        )
-
-        // RIGHT: status, diagnostics, monitor and controls
+        // RIGHT: existing measurements and existing Start/Stop actions.
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
-        val status = glass()
-        status.addView(label("ENGINE STATUS", 9f, GREEN, true))
-        state = label("STANDBY / WAITING", 14f, WHITE, true)
+        val status = glass().apply {
+            setPadding(d(11), d(7), d(11), d(7))
+        }
+        status.addView(label("ENGINE STATUS", 8f, GREEN, true))
+        state = label("STANDBY / WAITING", 11f, WHITE, true)
         status.addView(state)
-        right.addView(
-            status,
-            LinearLayout.LayoutParams(-1, d(57))
-        )
+        right.addView(status, LinearLayout.LayoutParams(-1, d(49)))
 
         val metrics = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-
-        val dnsCard = glass()
-        dnsCard.addView(label("DNS ANALYSIS", 9f, GREEN, true))
-        dns = label("Not tested", 10f, WHITE)
+        val dnsCard = glass().apply { setPadding(d(9), d(7), d(8), d(6)) }
+        dnsCard.addView(label("DNS ANALYSIS", 8f, GREEN, true))
+        dns = label("Not tested", 8.5f, WHITE)
         dnsCard.addView(dns)
-        metrics.addView(
-            dnsCard,
-            LinearLayout.LayoutParams(0, d(76), 1f)
-        )
+        metrics.addView(dnsCard, LinearLayout.LayoutParams(0, d(70), 1f))
 
-        val tcpCard = glass()
-        tcpCard.addView(label("TCP CONNECT", 9f, GREEN, true))
-        tcp = label("Not tested", 10f, WHITE)
+        val tcpCard = glass().apply { setPadding(d(9), d(7), d(8), d(6)) }
+        tcpCard.addView(label("TCP CONNECT", 8f, GREEN, true))
+        tcp = label("Not tested", 8.5f, WHITE)
         tcpCard.addView(tcp)
-        val tcpParams = LinearLayout.LayoutParams(0, d(76), 1f)
-        tcpParams.marginStart = d(7)
+        val tcpParams = LinearLayout.LayoutParams(0, d(70), 1f)
+        tcpParams.marginStart = d(6)
         metrics.addView(tcpCard, tcpParams)
 
-        val metricsParams = LinearLayout.LayoutParams(-1, d(76))
-        metricsParams.topMargin = d(7)
+        val metricsParams = LinearLayout.LayoutParams(-1, d(70))
+        metricsParams.topMargin = d(6)
         right.addView(metrics, metricsParams)
 
-        val networkCard = glass()
-        networkCard.addView(
-            label("NETWORK INTELLIGENCE", 9f, GREEN, true)
-        )
-        mtu = label("Reading interface…", 10f, WHITE)
+        val networkCard = glass().apply {
+            setPadding(d(11), d(7), d(11), d(6))
+        }
+        networkCard.addView(label("NETWORK INTELLIGENCE", 8f, GREEN, true))
+        mtu = label("Reading interface…", 8.5f, WHITE)
         networkCard.addView(mtu)
-        monitor = label(
-            "Monitor idle • start engine to measure",
-            9f, MUTED
-        )
+        monitor = label("Monitor idle • start engine to measure", 8f, MUTED)
+        monitor.setLineSpacing(d(1).toFloat(), 1f)
         networkCard.addView(monitor)
-
-        val networkParams = LinearLayout.LayoutParams(-1, d(88))
-        networkParams.topMargin = d(7)
+        val networkParams = LinearLayout.LayoutParams(-1, d(91))
+        networkParams.topMargin = d(6)
         right.addView(networkCard, networkParams)
-
-        val logs = glass()
-        logs.addView(label("LIVE SYSTEM LOG", 9f, GREEN, true))
-        log = label(
-            "System initialized.\nAwaiting diagnostics.",
-            9f, MUTED
-        )
-        logs.addView(log)
-
-        val logParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        logParams.topMargin = d(7)
-        right.addView(logs, logParams)
 
         start = Button(this).apply {
             text = "START ADAPTIVE SCAN"
-            textSize = 12f
+            textSize = 11f
             isAllCaps = false
-            setTextColor(Color.BLACK)
+            setTextColor(0xFF03111C.toInt())
             typeface = Typeface.DEFAULT_BOLD
+            elevation = d(5).toFloat()
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(
-                    0xFF55CFFF.toInt(),
-                    0xFFB4EEFF.toInt()
-                )
+                intArrayOf(0xFF51C9F4.toInt(), 0xFFB5F0FF.toInt())
             ).apply {
-                cornerRadius = d(11).toFloat()
+                cornerRadius = d(10).toFloat()
+                setStroke(d(1), 0xFFDAF8FF.toInt())
             }
             setOnClickListener {
-                if (engineActive || engineStartingUi) {
-                    stopEngine()
-                } else {
-                    runDiagnostics()
-                }
+                if (engineActive || engineStartingUi) stopEngine() else runDiagnostics()
             }
         }
-
-        val buttonParams = LinearLayout.LayoutParams(-1, d(43))
+        val buttonParams = LinearLayout.LayoutParams(-1, d(42))
         buttonParams.topMargin = d(7)
         right.addView(start, buttonParams)
 
-        // Balanced columns with consistent spacing
-        val leftParams = LinearLayout.LayoutParams(0, -1, 0.92f)
-        leftParams.marginEnd = d(12)
+        val leftParams = LinearLayout.LayoutParams(0, -1, 0.96f)
+        leftParams.marginEnd = d(10)
         content.addView(left, leftParams)
 
-        val centerParams = LinearLayout.LayoutParams(0, -1, 1.18f)
-        centerParams.marginEnd = d(12)
+        val centerParams = LinearLayout.LayoutParams(0, -1, 1.08f)
+        centerParams.marginEnd = d(10)
         content.addView(center, centerParams)
 
-        content.addView(
-            right,
-            LinearLayout.LayoutParams(0, -1, 1.12f)
-        )
-
-        frame.addView(
-            content,
-            FrameLayout.LayoutParams(-1, -1)
-        )
-
+        content.addView(right, LinearLayout.LayoutParams(0, -1, 1.04f))
+        frame.addView(content, FrameLayout.LayoutParams(-1, -1))
         setContentView(frame)
     }
 
-    private fun addLog(s: String) {
-        log.text = (log.text.toString() + "\n" + s).takeLast(850)
+    private fun addLog(message: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { addLog(message) }
+            return
+        }
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        liveEvents.addLast("[$stamp] $message")
+        while (liveEvents.size > 24) liveEvents.removeFirst()
+        log.text = liveEvents.joinToString("\n")
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun showNetwork() {
@@ -558,6 +575,13 @@ class MainActivity : Activity() {
                         append(latestTunRate)
                         append("\nTCP/UDP-DNS/STUN diagnostics • NOT GAME PING/JITTER")
                     }
+                    addLog(
+                        "SAMPLE • TCP p50 ${snapshot.tcp50?.let { "${it}ms" } ?: "--"} / " +
+                        "p95 ${snapshot.tcp95?.let { "${it}ms" } ?: "--"} • " +
+                        "UDP-DNS ${snapshot.dns50?.let { "${it}ms" } ?: "--"} • " +
+                        "STUN ${snapshot.udpStun50?.let { "${it}ms" } ?: "--"} • " +
+                        "TCP fail ${snapshot.tcpFailureRate}% / DNS fail ${snapshot.dnsFailureRate}%"
+                    )
                 }
             }
         }, 0, 10, TimeUnit.SECONDS)

@@ -25,11 +25,11 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
-private const val BG = 0xFF050B08.toInt()
-private const val PANEL = 0xCC102219.toInt()
-private const val GREEN = 0xFF42FF91.toInt()
-private const val MUTED = 0xFF91B5A0.toInt()
-private const val WHITE = 0xFFE9FFF1.toInt()
+private const val BG = 0xFF050B14.toInt()
+private const val PANEL = 0xCC101D31.toInt()
+private const val GREEN = 0xFF69D8FF.toInt()
+private const val MUTED = 0xFF9AB9D2.toInt()
+private const val WHITE = 0xFFEAF7FF.toInt()
 
 data class Result(
     val name: String,
@@ -161,13 +161,13 @@ class MainActivity : Activity() {
 
     private fun glass(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(d(13), d(11), d(13), d(11))
+        setPadding(d(13), d(10), d(13), d(10))
         background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
-            intArrayOf(0xE51A3526.toInt(), 0xCC09150F.toInt())
+            intArrayOf(0xD91A3552.toInt(), 0xC9091729.toInt())
         ).apply {
             cornerRadius = d(15).toFloat()
-            setStroke(d(1), 0x8842FF91.toInt())
+            setStroke(d(1), 0x9969D8FF.toInt())
         }
     }
 
@@ -175,6 +175,17 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = BG
         window.navigationBarColor = BG
+        window.setFlags(
+            android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN,
+            android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN
+        )
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        )
         createUi()
         showNetwork()
         val filter = IntentFilter(VpnEngineService.ACTION_STATE)
@@ -188,73 +199,195 @@ class MainActivity : Activity() {
     }
 
     private fun createUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(d(12), d(10), d(12), d(10))
-            setBackgroundColor(BG)
+        val frame = FrameLayout(this)
+
+        val backgroundImage = ImageView(this).apply {
+            setImageResource(R.drawable.shadowwar_dashboard)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Shadow War dashboard background"
         }
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        frame.addView(
+            backgroundImage,
+            FrameLayout.LayoutParams(-1, -1)
+        )
 
-        left.addView(label("SHADOW WAR  /  COMMAND ENGINE", 20f, GREEN, true))
-        left.addView(label("ADAPTIVE NETWORK SYSTEM  •  API 28+", 10f, MUTED))
+        val shade = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0x66030B18, 0x55030B18, 0x99030B18.toInt())
+            )
+        }
+        frame.addView(shade, FrameLayout.LayoutParams(-1, -1))
 
-        radar = Radar(this)
-        left.addView(radar, LinearLayout.LayoutParams(-1, 0, 1f))
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(d(13), d(10), d(13), d(10))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        // ستون چپ: هویت و حالت مسیریابی
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        left.addView(
+            label("SHADOW WAR", 23f, GREEN, true)
+        )
+        left.addView(
+            label("COMMAND ENGINE  /  ADAPTIVE NETWORK", 9f, MUTED, true)
+        )
 
         val selector = glass()
-        selector.addView(label("ROUTING MODE", 11f, GREEN, true))
-        selector.addView(label("FOREGROUND APP ROUTING", 17f, WHITE, true))
+        selector.addView(label("ROUTING MODE", 10f, GREEN, true))
+        selector.addView(
+            label("FOREGROUND APP ROUTING", 15f, WHITE, true)
+        )
         routingModeText = label("Waiting for active app…", 10f, MUTED)
         selector.addView(routingModeText)
-        left.addView(selector, LinearLayout.LayoutParams(-1, d(94)))
+
+        val routeHint = label(
+            "Automatic foreground application detection",
+            9f, MUTED
+        )
+        selector.addView(routeHint)
+
+        val selectorParams = LinearLayout.LayoutParams(-1, -2)
+        selectorParams.topMargin = d(18)
+        left.addView(selector, selectorParams)
+
+        left.addView(
+            label("NETWORK CONTROL  •  ANDROID API 28+", 9f, MUTED, true)
+        )
+
+        // ستون مرکزی: رادار
+        val center = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+
+        center.addView(
+            label("NETWORK SCANNER", 12f, GREEN, true)
+        )
+
+        radar = Radar(this)
+        center.addView(
+            radar,
+            LinearLayout.LayoutParams(-1, 0, 1f)
+        )
+
+        center.addView(
+            label("LIVE DIAGNOSTIC RADAR", 9f, MUTED, true)
+        )
+
+        // ستون راست: وضعیت، تست‌ها، مانیتور و کنترل
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
 
         val status = glass()
-        status.addView(label("ENGINE STATUS", 11f, GREEN, true))
-        state = label("STANDBY  /  WAITING", 16f, WHITE, true)
+        status.addView(label("ENGINE STATUS", 10f, GREEN, true))
+        state = label("STANDBY / WAITING", 14f, WHITE, true)
         status.addView(state)
-        right.addView(status, LinearLayout.LayoutParams(-1, d(73)))
+        right.addView(status, LinearLayout.LayoutParams(-1, d(66)))
 
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
         val a = glass()
-        a.addView(label("DNS ANALYSIS", 11f, GREEN, true))
-        dns = label("Not tested", 12f)
+        a.addView(label("DNS ANALYSIS", 10f, GREEN, true))
+        dns = label("Not tested", 10f, WHITE)
         a.addView(dns)
-        row.addView(a, LinearLayout.LayoutParams(0, d(100), 1f))
+        row.addView(a, LinearLayout.LayoutParams(0, d(88), 1f))
+
         val b = glass()
-        b.addView(label("TCP CONNECT", 11f, GREEN, true))
-        tcp = label("Not tested", 12f)
+        b.addView(label("TCP CONNECT", 10f, GREEN, true))
+        tcp = label("Not tested", 10f, WHITE)
         b.addView(tcp)
-        row.addView(b, LinearLayout.LayoutParams(0, d(100), 1f))
-        right.addView(row)
+        val bp = LinearLayout.LayoutParams(0, d(88), 1f)
+        bp.marginStart = d(7)
+        row.addView(b, bp)
+
+        val rowParams = LinearLayout.LayoutParams(-1, d(88))
+        rowParams.topMargin = d(7)
+        right.addView(row, rowParams)
 
         val net = glass()
-        net.addView(label("NETWORK INTELLIGENCE", 11f, GREEN, true))
-        mtu = label("Reading interface…", 11f)
+        net.addView(label("NETWORK INTELLIGENCE", 10f, GREEN, true))
+        mtu = label("Reading interface…", 10f, WHITE)
         net.addView(mtu)
-        monitor = label("Monitor idle • start engine to measure", 11f, MUTED)
+        monitor = label(
+            "Monitor idle • start engine to measure",
+            9f, MUTED
+        )
         net.addView(monitor)
-        right.addView(net, LinearLayout.LayoutParams(-1, d(92)))
+
+        val netParams = LinearLayout.LayoutParams(-1, d(112))
+        netParams.topMargin = d(7)
+        right.addView(net, netParams)
 
         val logs = glass()
-        logs.addView(label("LIVE SYSTEM LOG", 11f, GREEN, true))
-        log = label("System initialized.\nAwaiting diagnostics.", 11f, MUTED)
+        logs.addView(label("LIVE SYSTEM LOG", 10f, GREEN, true))
+        log = label(
+            "System initialized.\nAwaiting diagnostics.",
+            9f, MUTED
+        )
+        log.setPadding(0, d(3), 0, 0)
         logs.addView(log)
-        right.addView(logs, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val logParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        logParams.topMargin = d(7)
+        right.addView(logs, logParams)
 
         start = Button(this).apply {
             text = "START ADAPTIVE SCAN"
+            textSize = 12f
+            isAllCaps = false
             setTextColor(Color.BLACK)
-            setBackgroundColor(GREEN)
-            setOnClickListener { if (engineActive || engineStartingUi) stopEngine() else runDiagnostics() }
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xFF69D8FF.toInt(), 0xFFB4EEFF.toInt())
+            ).apply {
+                cornerRadius = d(12).toFloat()
+            }
+            setOnClickListener {
+                if (engineActive || engineStartingUi) {
+                    stopEngine()
+                } else {
+                    runDiagnostics()
+                }
+            }
         }
-        right.addView(start, LinearLayout.LayoutParams(-1, d(48)))
 
-        root.addView(left, LinearLayout.LayoutParams(0, -1, 1.08f).apply {
-            marginEnd = d(10)
-        })
-        root.addView(right, LinearLayout.LayoutParams(0, -1, 1f))
-        setContentView(root)
+        val buttonParams = LinearLayout.LayoutParams(-1, d(45))
+        buttonParams.topMargin = d(7)
+        right.addView(start, buttonParams)
+
+        content.addView(
+            left,
+            LinearLayout.LayoutParams(0, -1, 0.88f).apply {
+                marginEnd = d(10)
+            }
+        )
+        content.addView(
+            center,
+            LinearLayout.LayoutParams(0, -1, 1.05f).apply {
+                marginEnd = d(10)
+            }
+        )
+        content.addView(
+            right,
+            LinearLayout.LayoutParams(0, -1, 1.15f)
+        )
+
+        frame.addView(
+            content,
+            FrameLayout.LayoutParams(-1, -1)
+        )
+
+        setContentView(frame)
     }
 
     private fun addLog(s: String) {
@@ -985,12 +1118,12 @@ class Radar(context: Context) : View(context) {
 
         p.style = Paint.Style.STROKE
         p.strokeWidth = 1.5f
-        p.color = 0xFF24563A.toInt()
+        p.color = 0xFF397DA8.toInt()
         for (i in 1..4) c.drawCircle(x, y, r * i / 4f, p)
         c.drawLine(x - r, y, x + r, y, p)
         c.drawLine(x, y - r, x, y + r, p)
 
-        p.color = 0x3342FF91
+        p.color = 0x3369D8FF
         p.style = Paint.Style.FILL
         c.drawCircle(x, y, r * .17f, p)
 

@@ -292,7 +292,7 @@ class MainActivity : Activity() {
         logScroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            addView(log, ScrollView.LayoutParams(-1, -2))
+            addView(log, FrameLayout.LayoutParams(-1, -2))
         }
         val feedParams = LinearLayout.LayoutParams(-1, 0, 1f)
         feedParams.topMargin = d(6)

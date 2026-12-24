@@ -31,7 +31,7 @@ import kotlin.math.*
 
 private const val BG = 0xFF050B14.toInt()
 private const val PANEL = 0xCC101D31.toInt()
-private const val GREEN = 0xFF69D8FF.toInt()
+private const val GREEN = 0xFF39FF91.toInt()
 private const val MUTED = 0xFF9AB9D2.toInt()
 private const val WHITE = 0xFFEAF7FF.toInt()
 
@@ -77,6 +77,7 @@ class MainActivity : Activity() {
     private lateinit var dns: TextView
     private lateinit var tcp: TextView
     private lateinit var mtu: TextView
+    private lateinit var transportMtu: TextView
     private lateinit var monitor: TextView
     private lateinit var log: TextView
     private lateinit var logScroll: ScrollView
@@ -111,6 +112,7 @@ class MainActivity : Activity() {
                     if (appliedMtu > 0) {
                         appliedTunnelMtuUi = appliedMtu
                         mtu.text = "TUN MTU (applied): $appliedMtu bytes\n$mtuStatus"
+                        transportMtu.text = "TCP MTU (configured): $appliedMtu bytes\nUDP MTU (configured): $appliedMtu bytes\nShared Android TUN MTU • not game-server MTU"
                         addLog("TUN MTU applied by Android VPN Builder: $appliedMtu")
                         addLog(mtuStatus)
                     }
@@ -133,6 +135,8 @@ class MainActivity : Activity() {
                     start.isEnabled = true
                 }
                 value.startsWith("ERROR") -> {
+                    appliedTunnelMtuUi = 0
+                    transportMtu.text = "TCP MTU: --\nUDP MTU: --\nShared Android TUN MTU • inactive"
                     engineActive = false
                     engineStartingUi = false
                     state.text = value
@@ -144,6 +148,7 @@ class MainActivity : Activity() {
                 }
                 value == "STOPPED" -> {
                     appliedTunnelMtuUi = 0
+                    transportMtu.text = "TCP MTU: --\nUDP MTU: --\nShared Android TUN MTU • inactive"
                     engineActive = false
                     engineStartingUi = false
                     state.text = "ENGINE STOPPED"
@@ -168,6 +173,33 @@ class MainActivity : Activity() {
             if (bold) setTypeface(null, Typeface.BOLD)
         }
 
+
+    private fun sectionHeader(title: String, symbol: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+
+            val iconFrame = TextView(this@MainActivity).apply {
+                text = symbol
+                textSize = 15f
+                gravity = android.view.Gravity.CENTER
+                setTextColor(GREEN)
+                background = GradientDrawable().apply {
+                    setColor(0x2239FF91)
+                    cornerRadius = d(7).toFloat()
+                    setStroke(d(1), 0x9939FF91.toInt())
+                }
+            }
+            addView(iconFrame, LinearLayout.LayoutParams(d(27), d(25)))
+
+            val heading = label(title, 8f, GREEN, true)
+            val headingParams = LinearLayout.LayoutParams(
+                0, -2, 1f
+            )
+            headingParams.marginStart = d(7)
+            addView(heading, headingParams)
+        }
+
     private fun glass(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(d(13), d(10), d(13), d(10))
@@ -176,7 +208,7 @@ class MainActivity : Activity() {
             intArrayOf(0xD91A3552.toInt(), 0xC9091729.toInt())
         ).apply {
             cornerRadius = d(15).toFloat()
-            setStroke(d(1), 0x9969D8FF.toInt())
+            setStroke(d(1), 0x9939FF91.toInt())
         }
     }
 
@@ -243,7 +275,7 @@ class MainActivity : Activity() {
         left.addView(accent, accentParams)
 
         val routeCard = glass()
-        routeCard.addView(label("ACTIVE ROUTING", 8f, GREEN, true))
+        routeCard.addView(sectionHeader("ACTIVE ROUTING", "⇄"))
         routeCard.addView(label("FOREGROUND APP", 12f, WHITE, true))
         routingModeText = label("Waiting for active app…", 9f, MUTED)
         routeCard.addView(routingModeText)
@@ -284,7 +316,7 @@ class MainActivity : Activity() {
         liveHeader.addView(liveDot, LinearLayout.LayoutParams(d(7), d(7)))
         val liveTitleParams = LinearLayout.LayoutParams(0, -2, 1f)
         liveTitleParams.marginStart = d(6)
-        liveHeader.addView(label("LIVE EVENT STREAM", 9f, WHITE, true), liveTitleParams)
+        liveHeader.addView(label("LIVE MONITOR", 9f, WHITE, true), liveTitleParams)
         liveHeader.addView(label("REAL DATA", 7f, GREEN, true))
         liveCard.addView(liveHeader)
 
@@ -333,7 +365,7 @@ class MainActivity : Activity() {
         val status = glass().apply {
             setPadding(d(11), d(7), d(11), d(7))
         }
-        status.addView(label("ENGINE STATUS", 8f, GREEN, true))
+        status.addView(sectionHeader("ENGINE STATUS", "◆"))
         state = label("STANDBY / WAITING", 11f, WHITE, true)
         status.addView(state)
         right.addView(status, LinearLayout.LayoutParams(-1, d(49)))
@@ -342,13 +374,13 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
         }
         val dnsCard = glass().apply { setPadding(d(9), d(7), d(8), d(6)) }
-        dnsCard.addView(label("DNS ANALYSIS", 8f, GREEN, true))
+        dnsCard.addView(sectionHeader("DNS ANALYSIS", "◎"))
         dns = label("Not tested", 8.5f, WHITE)
         dnsCard.addView(dns)
         metrics.addView(dnsCard, LinearLayout.LayoutParams(0, d(70), 1f))
 
         val tcpCard = glass().apply { setPadding(d(9), d(7), d(8), d(6)) }
-        tcpCard.addView(label("TCP CONNECT", 8f, GREEN, true))
+        tcpCard.addView(sectionHeader("TCP CONNECT", "↔"))
         tcp = label("Not tested", 8.5f, WHITE)
         tcpCard.addView(tcp)
         val tcpParams = LinearLayout.LayoutParams(0, d(70), 1f)
@@ -362,13 +394,19 @@ class MainActivity : Activity() {
         val networkCard = glass().apply {
             setPadding(d(11), d(7), d(11), d(6))
         }
-        networkCard.addView(label("NETWORK INTELLIGENCE", 8f, GREEN, true))
+        networkCard.addView(sectionHeader("NETWORK INTELLIGENCE", "▦"))
         mtu = label("Reading interface…", 8.5f, WHITE)
         networkCard.addView(mtu)
+        transportMtu = label(
+            "TCP MTU: --\nUDP MTU: --\nShared Android TUN MTU • inactive",
+            8f, WHITE
+        )
+        transportMtu.setLineSpacing(d(1).toFloat(), 1f)
+        networkCard.addView(transportMtu)
         monitor = label("Monitor idle • start engine to measure", 8f, MUTED)
         monitor.setLineSpacing(d(1).toFloat(), 1f)
         networkCard.addView(monitor)
-        val networkParams = LinearLayout.LayoutParams(-1, d(91))
+        val networkParams = LinearLayout.LayoutParams(-1, d(165))
         networkParams.topMargin = d(6)
         right.addView(networkCard, networkParams)
 
@@ -381,10 +419,10 @@ class MainActivity : Activity() {
             elevation = d(5).toFloat()
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xFF51C9F4.toInt(), 0xFFB5F0FF.toInt())
+                intArrayOf(0xFF16D978.toInt(), 0xFF8CFFC1.toInt())
             ).apply {
                 cornerRadius = d(10).toFloat()
-                setStroke(d(1), 0xFFDAF8FF.toInt())
+                setStroke(d(1), 0xFF39FF91.toInt())
             }
             setOnClickListener {
                 if (engineActive || engineStartingUi) stopEngine() else runDiagnostics()
@@ -436,9 +474,17 @@ class MainActivity : Activity() {
             }
             val underlayMtu = lp?.mtu?.toString() ?: "Unavailable"
             mtu.text = if (appliedTunnelMtuUi > 0) {
-                "TUN MTU (applied): $appliedTunnelMtuUi bytes\nPhysical underlay: $type • MTU $underlayMtu"
+                "TUN MTU (service-applied): $appliedTunnelMtuUi bytes\nPhysical underlay: $type • MTU $underlayMtu"
             } else {
                 "Physical underlay: $type\nUnderlay MTU: $underlayMtu\nTUN MTU: not active"
+            }
+
+            transportMtu.text = if (appliedTunnelMtuUi > 0) {
+                "TCP MTU (configured): $appliedTunnelMtuUi bytes\n" +
+                    "UDP MTU (configured): $appliedTunnelMtuUi bytes\n" +
+                    "One shared Android TUN MTU • not game-server MTU"
+            } else {
+                "TCP MTU: --\nUDP MTU: --\nShared Android TUN MTU • inactive"
             }
         } catch (_: Exception) {
             mtu.text = "Network information unavailable"
@@ -583,7 +629,14 @@ class MainActivity : Activity() {
                         append(snapshot.udpStunFailureRate)
                         append("%\nΔTCP median: ")
                         append(snapshot.tcpDeltaMedian?.let { "$it ms" } ?: "--")
-                        append(" • ")
+                        val stability = (
+                            (100 - snapshot.tcpFailureRate).coerceIn(0, 100) +
+                            (100 - snapshot.dnsFailureRate).coerceIn(0, 100) +
+                            (100 - snapshot.udpStunFailureRate).coerceIn(0, 100)
+                        ) / 3
+                        append("%\nSTABILITY: ")
+                        append(stability)
+                        append("% • TUN ")
                         append(latestTunRate)
                         append("\nTCP/UDP-DNS/STUN diagnostics • NOT GAME PING/JITTER")
                     }

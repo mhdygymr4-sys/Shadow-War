@@ -929,13 +929,21 @@ class MainActivity : Activity() {
                     Context.CONNECTIVITY_SERVICE
                 ) as ConnectivityManager
 
-                val active = cm.activeNetwork
-                val caps = active?.let { cm.getNetworkCapabilities(it) }
-                val props = active?.let { cm.getLinkProperties(it) }
+                // Find VPN independently of activeNetwork.
+                // Shadow War may be excluded from its own per-app VPN.
+                val vpnNetwork = cm.allNetworks.firstOrNull { network ->
+                    cm.getNetworkCapabilities(network)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                }
 
-                val isVpn =
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                val caps = vpnNetwork?.let {
+                    cm.getNetworkCapabilities(it)
+                }
+                val props = vpnNetwork?.let {
+                    cm.getLinkProperties(it)
+                }
 
+                val isVpn = vpnNetwork != null
                 val iface = props?.interfaceName.orEmpty()
 
                 val hasDefaultRoute =
@@ -976,10 +984,10 @@ class MainActivity : Activity() {
 
                 val message = when {
                     !isVpn ->
-                        "VPN NOT ACTIVE AS DEFAULT NETWORK"
+                        "VPN NETWORK NOT FOUND"
 
                     !hasDefaultRoute ->
-                        "VPN FOUND / DEFAULT ROUTE NOT CONFIRMED"
+                        "VPN NETWORK FOUND / DEFAULT ROUTE NOT CONFIRMED"
 
                     interfaceUp == false ->
                         "VPN ROUTE FOUND / INTERFACE DOWN"

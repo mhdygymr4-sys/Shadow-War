@@ -267,6 +267,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         left.addView(label("SHADOW WAR", 23f, WHITE, true))
+        left.addView(label("BUILD #47  •  COMMIT e277ec6", 10f, MUTED, true))
+        left.addView(label("BASELINE RUN47", 9f, MUTED))
         left.addView(label("ADAPTIVE NETWORK SYSTEM", 8f, GREEN, true))
 
         val accent = View(this).apply { setBackgroundColor(GREEN) }

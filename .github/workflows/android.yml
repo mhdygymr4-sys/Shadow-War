@@ -2,7 +2,10 @@ name: Shadow War Build
 
 on:
   push:
-    branches: [shadowwar-x, shadowwar-x-engine-tune-20261224-154452]
+    branches:
+      - shadowwar-x
+      - shadowwar-x-engine-tune-20261224-154452
+      - shadowwar-auto-routing-recovery
   workflow_dispatch:
 
 permissions:

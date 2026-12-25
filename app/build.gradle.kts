@@ -12,8 +12,8 @@ android {
         applicationId = "com.shadowwar"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 48
+        versionName = "1.0.0-run47"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

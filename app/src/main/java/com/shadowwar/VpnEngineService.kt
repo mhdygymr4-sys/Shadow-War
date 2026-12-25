@@ -74,6 +74,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var appliedTunnelMtu = 0
     @Volatile private var mtuProbeStatus = "MTU probe not run"
     private var dnsAddress = "1.1.1.1"
+    @Volatile private var engineIsActive = false
+    @Volatile private var connectedAtElapsed = 0L
     @Volatile private var activeRoutedPackage = ""
     @Volatile private var lastKnownForegroundPackage = ""
     @Volatile private var cachedHomePackage = ""
@@ -110,6 +112,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             stopRequested = false
             engineStarting = true
+            engineIsActive = false
+            connectedAtElapsed = 0L
             dnsAddress = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
         }
 
@@ -142,8 +146,10 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                     } else {
                         engineStarting = false
                         startupThread = null
+                        engineIsActive = true
+                        connectedAtElapsed = SystemClock.elapsedRealtime()
                         publish("ENGINE_STARTED")
-                        updateNotification("Engine active • foreground app routing")
+                        updateNotification("VPN فعال است")
                         false
                     }
                 }
@@ -576,7 +582,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 activeRoutedPackage = target
                 routingCandidatePackage = ""
                 routingCandidateSamples = 0
-                updateNotification("Foreground app • $target")
+                updateNotification("VPN فعال است")
                 publish("APP_ROUTED")
                 Log.i(TAG, "Foreground routing switched successfully: $target")
             } catch (e: Exception) {
@@ -944,6 +950,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         synchronized(lifecycleLock) {
             stopRequested = true
             engineStarting = false
+            engineIsActive = false
+            connectedAtElapsed = 0L
             startupThread = null
             server = commandServer
             commandServer = null
@@ -955,6 +963,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         closeResources(server, descriptor, callback)
         if (publishStopped) publish("STOPPED")
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        updateNotification("VPN غیرفعال است")
         stopSelf()
     }
 
@@ -1003,24 +1012,35 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return if (Build.VERSION.SDK_INT >= 26) {
+
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL)
-                .setContentTitle("Shadow War")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("Shadow War")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build()
         }
+
+        builder
+            .setContentTitle("Shadow War")
+            .setContentText(message)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentIntent(open)
+            .setOngoing(engineIsActive || engineStarting)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+
+        if (engineIsActive && connectedAtElapsed > 0L) {
+            builder
+                .setWhen(connectedAtElapsed)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+        }
+
+        if (!engineIsActive && !engineStarting) {
+            builder.setAutoCancel(true)
+        }
+
+        return builder.build()
     }
 
     private fun updateNotification(message: String) {

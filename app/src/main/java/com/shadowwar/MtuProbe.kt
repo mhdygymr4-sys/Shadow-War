@@ -3,6 +3,7 @@ package com.shadowwar
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 data class MtuProbeResult(
     val mtu: Int?,
@@ -12,7 +13,19 @@ data class MtuProbeResult(
 object MtuProbe {
     private val targets = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")
 
-    private data class Check(val passed: Boolean, val responders: Int)
+    private data class HostResult(
+        val transmitted: Int,
+        val received: Int,
+        val times: List<Double>
+    )
+
+    private data class CandidateResult(
+        val mtu: Int,
+        val successRatio: Double,
+        val medianRtt: Double,
+        val jitter: Double,
+        val responders: Int
+    )
 
     fun findPathMtu(reportedUnderlayMtu: Int): MtuProbeResult {
         val maximum = reportedUnderlayMtu.coerceIn(576, 1500)
@@ -21,109 +34,200 @@ object MtuProbe {
             return MtuProbeResult(null, "ICMP DF unavailable; conservative fallback")
         }
 
+        val candidates = (
+            listOf(1200, 1280, 1360, 1440, 1500, maximum)
+                .filter { it <= maximum && it >= 576 } + maximum
+            ).distinct().sorted()
+
         val executor = Executors.newFixedThreadPool(targets.size)
+
         try {
-            val baseline = testMtu(576, executor)
-            if (!baseline.passed) {
+            if (Thread.currentThread().isInterrupted) {
+                return MtuProbeResult(null, "Probe cancelled; fallback used")
+            }
+
+            val results = candidates.mapNotNull { mtu ->
+                if (Thread.currentThread().isInterrupted) return@mapNotNull null
+                testCandidate(mtu, executor)
+            }
+
+            if (Thread.currentThread().isInterrupted) {
+                return MtuProbeResult(null, "Probe cancelled; fallback used")
+            }
+
+            val eligible = results.filter {
+                it.successRatio >= 0.80 && it.responders >= 2
+            }
+
+            if (eligible.isEmpty()) {
                 return MtuProbeResult(
                     null,
-                    "ICMP inconclusive: ${baseline.responders}/3 endpoints responded; fallback used"
+                    "ICMP measurements inconclusive; conservative fallback used"
                 )
             }
 
-            var low = 576
-            var high = maximum
-            var best = 576
+            // Loss is the primary criterion. RTT stability and median latency
+            // break close results; MTU size itself receives no performance bonus.
+            val best = eligible.minWithOrNull(
+                compareBy<CandidateResult> { 1.0 - it.successRatio }
+                    .thenBy { it.jitter }
+                    .thenBy { it.medianRtt }
+                    .thenBy { abs(it.mtu - 1280) }
+                    .thenBy { it.mtu }
+            ) ?: return MtuProbeResult(null, "No stable candidate; fallback used")
 
-            while (low <= high) {
-                if (Thread.currentThread().isInterrupted) {
-                    return MtuProbeResult(null, "Probe cancelled; fallback used")
-                }
+            val confirmation = testCandidate(best.mtu, executor)
+                ?: return MtuProbeResult(null, "MTU confirmation failed; fallback used")
 
-                val candidate = low + (high - low) / 2
-                val result = testMtu(candidate, executor)
-
-                if (result.passed) {
-                    best = candidate
-                    low = candidate + 1
-                } else {
-                    high = candidate - 1
-                }
+            if (confirmation.successRatio < 0.80 ||
+                confirmation.responders < 2
+            ) {
+                return MtuProbeResult(
+                    null,
+                    "Selected MTU failed confirmation; conservative fallback used"
+                )
             }
 
-            repeat(2) {
-                if (Thread.currentThread().isInterrupted ||
-                    !testMtu(best, executor).passed) {
-                    return MtuProbeResult(null, "MTU boundary unstable; fallback used")
-                }
-            }
+            val lossPercent = ((1.0 - best.successRatio) * 100.0).toInt()
 
             return MtuProbeResult(
-                best,
-                "IPv4 ICMP DF estimate: $best bytes; 3 probes per endpoint, 2/3 quorum, repeated confirmation; NOT game UDP MTU"
+                best.mtu,
+                "ICMP DF estimate: ${best.mtu}B; loss=${lossPercent}%, " +
+                    "median RTT=${best.medianRtt.toInt()}ms, " +
+                    "jitter=${best.jitter.toInt()}ms; " +
+                    "3 endpoints; confirmed; NOT game UDP ping"
             )
         } finally {
             executor.shutdownNow()
         }
     }
 
-    private fun testMtu(
+    private fun testCandidate(
         mtu: Int,
         executor: java.util.concurrent.ExecutorService
-    ): Check {
+    ): CandidateResult? {
         if (mtu !in 576..1500 || Thread.currentThread().isInterrupted) {
-            return Check(false, 0)
+            return null
         }
 
         val futures = targets.map { host ->
-            executor.submit<Boolean> { pingDf(host, mtu) }
+            executor.submit<HostResult?> { pingDf(host, mtu) }
         }
 
-        val passed = futures.count {
+        val hostResults = futures.mapNotNull {
             try {
-                it.get(6, TimeUnit.SECONDS)
+                it.get(7, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
-                false
+                null
             } catch (_: Exception) {
-                false
+                // A failed endpoint must count as packet loss.
+                HostResult(4, 0, emptyList())
             }
         }
 
-        return Check(passed >= 2, passed)
+        if (Thread.currentThread().isInterrupted || hostResults.isEmpty()) {
+            return null
+        }
+
+        val transmitted = hostResults.sumOf { it.transmitted }
+        val received = hostResults.sumOf { it.received }
+
+        if (transmitted <= 0) return null
+
+        val allTimes = hostResults.flatMap { it.times }.sorted()
+        if (allTimes.isEmpty()) return null
+
+        // Measure variation within each endpoint to avoid treating
+        // different endpoint distances as packet jitter.
+        val hostJitters = hostResults.mapNotNull { result ->
+            if (result.times.size < 2) {
+                null
+            } else {
+                // Preserve packet arrival order when measuring jitter.
+                val differences = result.times.zipWithNext { a, b ->
+                    abs(b - a)
+                }
+                median(differences)
+            }
+        }
+
+        val jitter = if (hostJitters.isEmpty()) {
+            Double.MAX_VALUE
+        } else {
+            median(hostJitters)
+        }
+
+        return CandidateResult(
+            mtu = mtu,
+            successRatio = received.toDouble() / transmitted,
+            medianRtt = median(allTimes),
+            jitter = jitter,
+            responders = hostResults.count { it.received > 0 }
+        )
     }
 
-    private fun pingDf(host: String, mtu: Int): Boolean {
+    private fun pingDf(host: String, mtu: Int): HostResult? {
         val payload = mtu - 28
         var process: Process? = null
 
         return try {
             process = ProcessBuilder(
-                "/system/bin/ping", "-4", "-M", "do",
-                "-s", payload.toString(), "-c", "3", "-W", "1", host
+                "/system/bin/ping",
+                "-4", "-M", "do",
+                "-s", payload.toString(),
+                "-c", "4", "-W", "1",
+                host
             ).redirectErrorStream(true).start()
 
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+            if (!process.waitFor(6, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
-                return false
+                return HostResult(4, 0, emptyList())
             }
 
             val output = process.inputStream.bufferedReader().use { it.readText() }
+
             val summary = Regex(
                 "(?i)(\\d+)\\s+packets transmitted,\\s*(\\d+)\\s+(?:packets\\s+)?received"
             ).find(output)
 
+            val transmitted = summary?.groupValues?.get(1)?.toIntOrNull() ?: 4
             val received = summary?.groupValues?.get(2)?.toIntOrNull()
-                ?: Regex("(?m)^\\s*\\d+ bytes from ").findAll(output).count()
+                ?: Regex("(?m)^\\s*\\d+ bytes from ")
+                    .findAll(output).count()
 
-            process.exitValue() == 0 && received >= 2
+            val times = Regex(
+                "(?i)time[=<]([0-9]+(?:\\.[0-9]+)?)\\s*ms"
+            ).findAll(output).mapNotNull {
+                it.groupValues[1].toDoubleOrNull()
+            }.toList()
+
+            if (transmitted <= 0) return HostResult(4, 0, emptyList())
+
+            HostResult(
+                transmitted = transmitted,
+                received = received.coerceIn(0, transmitted),
+                times = times
+            )
         } catch (_: InterruptedException) {
             try { process?.destroyForcibly() } catch (_: Throwable) {}
             Thread.currentThread().interrupt()
-            false
+            null
         } catch (_: Throwable) {
             try { process?.destroyForcibly() } catch (_: Throwable) {}
-            false
+            HostResult(4, 0, emptyList())
+        }
+    }
+
+    private fun median(values: List<Double>): Double {
+        if (values.isEmpty()) return Double.MAX_VALUE
+        val sorted = values.sorted()
+        val middle = sorted.size / 2
+
+        return if (sorted.size % 2 == 0) {
+            (sorted[middle - 1] + sorted[middle]) / 2.0
+        } else {
+            sorted[middle]
         }
     }
 }

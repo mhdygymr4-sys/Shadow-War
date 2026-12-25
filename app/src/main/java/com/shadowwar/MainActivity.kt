@@ -85,6 +85,7 @@ class MainActivity : Activity() {
     private var pendingUsageAccess = false
     private lateinit var routingModeText: TextView
     private val vpnRequestCode = 7102
+    private val notificationPermissionRequestCode = 7103
 
     private val engineReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -185,6 +186,53 @@ class MainActivity : Activity() {
             registerReceiver(engineReceiver, filter)
         }
         receiverRegistered = true
+        requestNotificationPermissionIfNeeded()
+    }
+
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return
+
+        val permission = android.Manifest.permission.POST_NOTIFICATIONS
+        if (checkSelfPermission(permission) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return
+
+        val prefs = getSharedPreferences("shadowwar_permissions", MODE_PRIVATE)
+        val alreadyRequested =
+            prefs.getBoolean("notification_permission_requested", false)
+
+        if (!alreadyRequested || shouldShowRequestPermissionRationale(permission)) {
+            prefs.edit()
+                .putBoolean("notification_permission_requested", true)
+                .apply()
+
+            requestPermissions(
+                arrayOf(permission),
+                notificationPermissionRequestCode
+            )
+        }
+    }
+
+    @Deprecated("Deprecated in Android API; retained for API 28 compatibility")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+
+        if (requestCode == notificationPermissionRequestCode) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+            Toast.makeText(
+                this,
+                if (granted) "Shadow War notifications enabled"
+                else "Notifications are disabled; enable them in Android Settings",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun createUi() {

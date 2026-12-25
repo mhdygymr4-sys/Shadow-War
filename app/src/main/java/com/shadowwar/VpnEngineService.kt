@@ -85,6 +85,14 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var configTemplate = ""
     private val routingExecutor = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var routingTask: ScheduledFuture<*>? = null
+
+    // MTU observation is separate from the automatic app-routing executor.
+    private val mtuExecutor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var mtuWatchTask: ScheduledFuture<*>? = null
+    @Volatile private var mtuScanStarted = false
+    @Volatile private var tunGeneration = 0L
+    @Volatile private var lastOpenedMtu = 0
+    @Volatile private var tunnelStartedAtWall = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var defaultInterfaceListener: InterfaceUpdateListener? = null
     @Volatile private var underlyingNetwork: Network? = null
@@ -304,28 +312,18 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         ensureNotStopping()
 
         val underlayMtu = reportedUnderlayMtu()
-        val probe = MtuProbe.findPathMtu(underlayMtu)
         ensureNotStopping()
-        // If probing is inconclusive, use the physical network's reported MTU.
-        // This is a fallback, not a claim that the value passed the probe.
-        val fallbackMtu = underlayMtu.coerceIn(576, 1500)
-        val ipv6Available = hasUsableIPv6()
-        val ipv6Enabled = ipv6Available && (
-            probe.mtu?.let { it >= 1280 } ?: (fallbackMtu >= 1280)
-        )
-        val mtu = when {
-            probe.mtu != null && ipv6Enabled -> probe.mtu.coerceIn(1280, 1500)
-            probe.mtu != null -> probe.mtu.coerceIn(576, 1500)
-            ipv6Enabled -> fallbackMtu.coerceIn(1280, 1500)
-            else -> fallbackMtu
-        }
 
-        mtuProbeStatus = "Probe MTU: ${probe.mtu?.let { "$it bytes" } ?: "not confirmed; fallback used"}\nApplied TUN MTU: $mtu bytes\n${probe.detail}"
+        // Establish the tunnel immediately. MTU probing runs later,
+        // after foreground-app routing has detected the launched app.
+        val mtu = recommendedTunnelMtu().coerceIn(576, 1500)
+        val ipv6Enabled = hasUsableIPv6() && mtu >= 1280
+
+        mtuProbeStatus =
+            "Initial TUN MTU: $mtu bytes; path-MTU scan waits for foreground app"
         Log.i(
             TAG,
-            "MTU decision: underlay=$underlayMtu, " +
-                "probe=${probe.mtu}, selected=$mtu, ipv6=$ipv6Enabled; " +
-                probe.detail
+            "Initial MTU=$mtu, underlay=$underlayMtu, IPv6=$ipv6Enabled"
         )
         val tunAddresses = if (ipv6Enabled) {
             """["172.19.0.1/30", "fdfe:dcba:9876::1/126"]"""
@@ -409,6 +407,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         server.startOrReloadService(config, OverrideOptions())
         ensureNotStopping()
         startForegroundRoutingMonitor()
+        startMtuWatch()
 
         markStage("Network monitor registration")
         registerNetworkMonitor()
@@ -417,6 +416,196 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         markStage("Engine ready")
     }
 
+
+    private fun startMtuWatch() {
+        if (mtuWatchTask != null) return
+
+        mtuWatchTask = mtuExecutor.scheduleWithFixedDelay({
+            if (stopRequested || Thread.currentThread().isInterrupted) {
+                return@scheduleWithFixedDelay
+            }
+
+            val home = homePackageName()
+            val foreground = activeRoutedPackage
+
+            if (
+                foreground.isNotBlank() &&
+                foreground != home &&
+                foreground != packageName &&
+                !mtuScanStarted
+            ) {
+                synchronized(lifecycleLock) {
+                    if (!stopRequested && !mtuScanStarted) {
+                        mtuScanStarted = true
+                        mtuExecutor.execute {
+                            runForegroundMtuScan(foreground)
+                        }
+                    }
+                }
+            }
+        }, 2, 2, TimeUnit.SECONDS)
+    }
+
+    private fun runForegroundMtuScan(foregroundPackage: String) {
+        val underlay = reportedUnderlayMtu()
+
+        publish("MTU_SCANNING")
+        updateNotification("Checking path MTU • $foregroundPackage")
+
+        while (!stopRequested && !Thread.currentThread().isInterrupted) {
+            val result = try {
+                MtuProbe.findPathMtu(underlay)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "MTU probe attempt failed", e)
+                MtuProbeResult(null, "Probe error: ${e.message}")
+            }
+
+            if (stopRequested || Thread.currentThread().isInterrupted) return
+
+            val candidate = result.mtu
+            if (candidate == null) {
+                mtuProbeStatus =
+                    "MTU not confirmed; retrying. ${result.detail}"
+                publish("MTU_PENDING")
+                updateNotification("MTU verification pending")
+                try {
+                    Thread.sleep(10000L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
+                continue
+            }
+
+            val server = synchronized(lifecycleLock) {
+                if (stopRequested) null else commandServer
+            } ?: return
+
+            val template = configTemplate
+            if (!template.contains("__SHADOW_ACTIVE_PACKAGE_JSON__")) {
+                mtuProbeStatus = "Cannot apply MTU: automatic routing template is missing"
+                publish("MTU_PENDING")
+                updateNotification("MTU application pending")
+                mtuScanStarted = false
+                return
+            }
+
+            // Use only the package already confirmed by automatic routing.
+            val routedPackage = activeRoutedPackage
+            if (
+                routedPackage.isBlank() ||
+                routedPackage == homePackageName() ||
+                routedPackage == packageName
+            ) {
+                mtuProbeStatus = "Waiting for a confirmed automatic app route"
+                publish("MTU_PENDING")
+                mtuScanStarted = false
+                return
+            }
+
+            val packageConfig = template.replace(
+                "__SHADOW_ACTIVE_PACKAGE_JSON__",
+                JSONObject.quote(routedPackage)
+            )
+            val updatedConfig = packageConfig.replace(
+                Regex("\"mtu\"\\s*:\\s*\\d+"),
+                "\"mtu\": $candidate"
+            )
+
+            try {
+                ensureNotStopping()
+                Libbox.checkConfig(updatedConfig)
+                ensureNotStopping()
+
+                mtuProbeStatus =
+                    "Candidate $candidate bytes found; waiting for Android TUN confirmation"
+                publish("MTU_PENDING")
+                updateNotification("Applying MTU $candidate")
+
+                // Capture the generation inside the serialized routing queue,
+                // immediately before this MTU-specific reload begins.
+                val reloadFuture = routingExecutor.submit(
+                    java.util.concurrent.Callable<Long> {
+                        val currentServer = commandServer
+                        if (
+                            stopRequested ||
+                            currentServer == null ||
+                            activeRoutedPackage != routedPackage
+                        ) {
+                            -1L
+                        } else {
+                            val generationBeforeReload = tunGeneration
+                            currentServer.startOrReloadService(
+                                updatedConfig,
+                                OverrideOptions()
+                            )
+                            generationBeforeReload
+                        }
+                    }
+                )
+
+                val generationBeforeReload = reloadFuture.get()
+                if (generationBeforeReload < 0L) {
+                    mtuProbeStatus =
+                        "MTU apply deferred because the confirmed app route changed"
+                    publish("MTU_PENDING")
+                    mtuScanStarted = false
+                    return
+                }
+
+                // A config reload alone is not proof that Android rebuilt TUN.
+                // Wait for openTun() to report the candidate MTU.
+                val deadline = SystemClock.elapsedRealtime() + 30000L
+                var confirmed = false
+
+                while (
+                    !stopRequested &&
+                    !Thread.currentThread().isInterrupted &&
+                    SystemClock.elapsedRealtime() < deadline
+                ) {
+                    if (
+                        tunGeneration > generationBeforeReload &&
+                        lastOpenedMtu == candidate
+                    ) {
+                        confirmed = true
+                        break
+                    }
+                    Thread.sleep(250L)
+                }
+
+                if (confirmed) {
+                    mtuProbeStatus =
+                        "MTU $candidate bytes confirmed by Android openTun. ${result.detail}"
+                    publish("MTU_APPLIED")
+                    updateNotification("Tunnel active • MTU $candidate")
+                    Log.i(TAG, "MTU successfully applied and confirmed: $candidate")
+                } else {
+                    mtuProbeStatus =
+                        "Candidate $candidate found, but Android TUN re-open was not confirmed. " +
+                        "Current applied MTU remains $appliedTunnelMtu"
+                    publish("MTU_PENDING")
+                    updateNotification("MTU candidate not yet applied")
+                    Log.w(TAG, mtuProbeStatus)
+                    mtuScanStarted = false
+                }
+                return
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            } catch (e: Exception) {
+                Log.e(TAG, "Could not apply MTU candidate $candidate", e)
+                mtuProbeStatus =
+                    "MTU candidate $candidate could not be applied: ${e.message}"
+                publish("MTU_PENDING")
+                updateNotification("MTU application pending")
+                mtuScanStarted = false
+                return
+            }
+        }
+    }
 
     private fun homePackageName(): String {
         cachedHomePackage.takeIf { it.isNotBlank() }?.let { return it }
@@ -675,8 +864,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             .setMtu(requestedMtu)
             .setBlocking(false)
 
-        appliedTunnelMtu = requestedMtu
-        Log.i(TAG, "Applying Android VPN Builder MTU=$requestedMtu")
+        Log.i(TAG, "Requesting Android VPN Builder MTU=$requestedMtu")
 
         var addressCount = 0
 
@@ -743,11 +931,29 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             val previousTunnel = tunnel
             tunnel = descriptor
+            appliedTunnelMtu = requestedMtu
+            lastOpenedMtu = requestedMtu
+
+            // Persist only the MTU that Android has successfully established.
+            // Keep the automatic-routing package placeholder untouched.
+            val mtuPattern = Regex("\"mtu\"\\s*:\\s*\\d+")
+            if (mtuPattern.containsMatchIn(configTemplate)) {
+                configTemplate = mtuPattern.replace(
+                    configTemplate,
+                    "\"mtu\": $requestedMtu"
+                )
+            }
+
+            tunGeneration++
+            if (tunnelStartedAtWall == 0L) {
+                tunnelStartedAtWall = System.currentTimeMillis()
+            }
             try { previousTunnel?.close() } catch (closeError: Exception) {
                 Log.w(TAG, "Previous TUN close warning", closeError)
             }
         }
-        Log.i(TAG, "Android VPN interface established; MTU=$requestedMtu")
+        Log.i(TAG, "Android VPN interface established; confirmed MTU=$requestedMtu")
+        updateNotification("Tunnel active • MTU $requestedMtu")
         return descriptor.fd
     }
 
@@ -1017,6 +1223,14 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun publish(state: String) {
+        getSharedPreferences("shadowwar_engine_state", MODE_PRIVATE)
+            .edit()
+            .putString(EXTRA_STATE, state)
+            .putInt(EXTRA_TUNNEL_MTU, appliedTunnelMtu)
+            .putString(EXTRA_MTU_STATUS, mtuProbeStatus)
+            .putString(EXTRA_ACTIVE_PACKAGE, activeRoutedPackage)
+            .apply()
+
         sendBroadcast(
             Intent(ACTION_STATE)
                 .setPackage(packageName)
@@ -1046,21 +1260,38 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val appText = activeRoutedPackage.ifBlank { "Waiting for foreground app" }
+        val mtuText = if (appliedTunnelMtu > 0) {
+            "$appliedTunnelMtu bytes"
+        } else {
+            "not yet confirmed"
+        }
+        val detail = "$message • App: $appText • TUN MTU: $mtuText"
+        val startedAt = tunnelStartedAtWall
+        val notificationTime = if (startedAt > 0L) startedAt else System.currentTimeMillis()
+
         return if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL)
-                .setContentTitle("Shadow War")
-                .setContentText(message)
+                .setContentTitle("SHADOW WAR • VPN ENGINE")
+                .setContentText(detail)
+                .setStyle(Notification.BigTextStyle().bigText(detail))
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(open)
+                .setWhen(notificationTime)
+                .setUsesChronometer(startedAt > 0L)
                 .setOngoing(true)
                 .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("Shadow War")
-                .setContentText(message)
+                .setContentTitle("SHADOW WAR • VPN ENGINE")
+                .setContentText(detail)
+                .setStyle(Notification.BigTextStyle().bigText(detail))
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(open)
+                .setWhen(notificationTime)
+                .setUsesChronometer(startedAt > 0L)
                 .setOngoing(true)
                 .build()
         }
@@ -1079,6 +1310,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onDestroy() {
         stopForegroundRoutingMonitor()
+        mtuWatchTask?.cancel(true)
+        mtuExecutor.shutdownNow()
         routingExecutor.shutdownNow()
         val server: CommandServer?
         val descriptor: ParcelFileDescriptor?

@@ -93,6 +93,9 @@ class MainActivity : Activity() {
     @Volatile private var mtuProbeStatusUi = "MTU probe: waiting"
     private var pendingUsageAccess = false
     private lateinit var routingModeText: TextView
+    private lateinit var trafficProof: TextView
+    @Volatile private var routedPackageUi = ""
+    @Volatile private var previousUidTraffic: Pair<Long, Long>? = null
     private val vpnRequestCode = 7102
 
     private val engineReceiver = object : BroadcastReceiver() {
@@ -109,6 +112,9 @@ class MainActivity : Activity() {
                         intent?.getIntExtra(VpnEngineService.EXTRA_TUNNEL_MTU, 0) ?: 0
                     val mtuStatus =
                         intent?.getStringExtra(VpnEngineService.EXTRA_MTU_STATUS).orEmpty()
+                    routedPackageUi =
+                        intent?.getStringExtra(VpnEngineService.EXTRA_ACTIVE_PACKAGE).orEmpty()
+                    previousUidTraffic = null
 
                     if (appliedMtu > 0) {
                         appliedTunnelMtuUi = appliedMtu
@@ -125,9 +131,27 @@ class MainActivity : Activity() {
                 value == "APP_ROUTED" -> {
                     val routed = intent?.getStringExtra(VpnEngineService.EXTRA_ACTIVE_PACKAGE).orEmpty()
                     if (routed.isNotBlank()) {
+                        routedPackageUi = routed
+                        previousUidTraffic = null
                         routingModeText.text = "Routing: $routed"
                         addLog("Foreground route changed: $routed")
                     }
+                }
+                value == "MTU_APPLIED" || value == "MTU_PENDING" ||
+                    value == "MTU_SCANNING" -> {
+                    val appliedMtu =
+                        intent?.getIntExtra(VpnEngineService.EXTRA_TUNNEL_MTU, 0) ?: 0
+                    val mtuStatus =
+                        intent?.getStringExtra(VpnEngineService.EXTRA_MTU_STATUS).orEmpty()
+                    if (appliedMtu > 0) {
+                        appliedTunnelMtuUi = appliedMtu
+                        mtu.text = "TUN MTU (confirmed): $appliedMtu bytes\\n$mtuStatus"
+                        transportMtu.text =
+                            "TCP MTU: $appliedMtu bytes\\nUDP MTU: $appliedMtu bytes\\nShared Android TUN MTU"
+                    } else {
+                        mtu.text = "TUN MTU: awaiting confirmation\\n$mtuStatus"
+                    }
+                    addLog(mtuStatus)
                 }
                 value == "STARTING" -> {
                     engineStartingUi = true
@@ -409,7 +433,13 @@ class MainActivity : Activity() {
         monitor = label("Monitor idle • start engine to measure", 8f, MUTED)
         monitor.setLineSpacing(d(1).toFloat(), 1f)
         networkCard.addView(monitor)
-        val networkParams = LinearLayout.LayoutParams(-1, d(165))
+        trafficProof = label(
+            "APP FLOW: waiting for routed app and UID counters",
+            7.2f, MUTED
+        )
+        trafficProof.setLineSpacing(d(1).toFloat(), 1f)
+        networkCard.addView(trafficProof)
+        val networkParams = LinearLayout.LayoutParams(-1, d(190))
         networkParams.topMargin = d(6)
         right.addView(networkCard, networkParams)
 
@@ -837,6 +867,52 @@ class MainActivity : Activity() {
 
     // Checks Android VPN default route and TUN byte counters.
     // This does not prove end-to-end delivery to game servers.
+    // Read-only correlation only. UID counters do not prove packet ownership
+    // inside the VPN; unsupported counters are explicitly reported as unknown.
+    private fun readAppTrafficStatus(tunMoving: Boolean): String {
+        val pkg = routedPackageUi
+        if (pkg.isBlank()) {
+            previousUidTraffic = null
+            return "APP FLOW: unknown • no foreground package reported"
+        }
+
+        return try {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            val appName = packageManager.getApplicationLabel(info).toString()
+            val uid = info.uid
+            val rx = android.net.TrafficStats.getUidRxBytes(uid)
+            val tx = android.net.TrafficStats.getUidTxBytes(uid)
+
+            if (rx < 0L || tx < 0L) {
+                previousUidTraffic = null
+                "$appName • UID counters unavailable • app tunnel flow: unknown"
+            } else {
+                val previous = previousUidTraffic
+                previousUidTraffic = rx to tx
+
+                if (previous == null) {
+                    "$appName • collecting UID baseline • app tunnel flow: unknown"
+                } else {
+                    val uidMoving = rx > previous.first || tx > previous.second
+                    val status = when {
+                        uidMoving && tunMoving ->
+                            "UID + TUN activity observed together; not packet-level proof"
+                        uidMoving ->
+                            "UID traffic observed; matching TUN activity not observed"
+                        tunMoving ->
+                            "TUN activity observed; this app's UID traffic not confirmed"
+                        else ->
+                            "No matching UID/TUN activity observed in this sample"
+                    }
+                    "$appName • UID RX ${rx - previous.first} B / TX ${tx - previous.second} B\n$status"
+                }
+            }
+        } catch (_: Exception) {
+            previousUidTraffic = null
+            "$pkg • UID statistics unavailable • app tunnel flow: unknown"
+        }
+    }
+
     private fun startVpnRouteVerification() {
         if (!activityVisible || !engineActive) return
         routeCheckTask?.cancel(true)
@@ -884,6 +960,8 @@ class MainActivity : Activity() {
                     (current.first > prior.first ||
                      current.second > prior.second)
 
+                val appFlowStatus = readAppTrafficStatus(moving)
+
                 if (current != null) {
                     if (prior != null) {
                         val elapsed = (current.third - prior.third).coerceAtLeast(1L)
@@ -922,6 +1000,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (activityVisible && engineActive) {
                         state.text = message
+                        trafficProof.text = appFlowStatus
 
                         if (iface.isNotBlank()) {
                             val applied = if (appliedTunnelMtuUi > 0) {
@@ -1036,6 +1115,23 @@ class MainActivity : Activity() {
                 addLog("Foreground routing requires Usage Access.")
                 start.isEnabled = true
             }
+        }
+
+        val saved = getSharedPreferences("shadowwar_engine_state", MODE_PRIVATE)
+        val savedMtu = saved.getInt(VpnEngineService.EXTRA_TUNNEL_MTU, 0)
+        val savedStatus = saved.getString(VpnEngineService.EXTRA_MTU_STATUS, "").orEmpty()
+        val savedPackage =
+            saved.getString(VpnEngineService.EXTRA_ACTIVE_PACKAGE, "").orEmpty()
+
+        if (savedPackage.isNotBlank()) {
+            routedPackageUi = savedPackage
+            routingModeText.text = "Routing: $savedPackage"
+        }
+        if (savedMtu > 0) {
+            appliedTunnelMtuUi = savedMtu
+            mtu.text = "TUN MTU (service-confirmed): $savedMtu bytes\\n$savedStatus"
+        } else if (savedStatus.isNotBlank()) {
+            mtu.text = "TUN MTU: awaiting confirmation\\n$savedStatus"
         }
     }
 

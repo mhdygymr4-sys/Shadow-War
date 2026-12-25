@@ -634,6 +634,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             ) == AppOpsManager.MODE_ALLOWED
 
             if (!allowed) {
+                Log.w(TAG, "Usage access is not allowed")
                 lastKnownForegroundPackage = home
                 return home
             }
@@ -644,52 +645,107 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
             val from = if (previousQuery > 0L) {
                 (previousQuery - 1_000L).coerceAtLeast(0L)
             } else {
-                (now - 60_000L).coerceAtLeast(0L)
+                (now - 10 * 60_000L).coerceAtLeast(0L)
             }
-            val events = usage.queryEvents(from, now)
-                ?: return lastKnownForegroundPackage.ifBlank { home }
 
             var foreground = lastKnownForegroundPackage.ifBlank { home }
+            var latestResumeTime = 0L
+            var eventCount = 0
+            val events = usage.queryEvents(from, now)
             val event = UsageEvents.Event()
 
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
+            if (events != null) {
+                while (events.hasNextEvent()) {
+                    events.getNextEvent(event)
+                    eventCount++
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                    event.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE
-                ) {
-                    foreground = home
-                    continue
-                }
-
-                val eventPackage = event.packageName ?: continue
-                if (eventPackage.isBlank()) continue
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    when (event.eventType) {
-                        UsageEvents.Event.ACTIVITY_RESUMED -> {
-                            foreground = eventPackage
-                        }
-                        UsageEvents.Event.ACTIVITY_PAUSED,
-                        UsageEvents.Event.ACTIVITY_STOPPED -> {
-                            if (foreground == eventPackage) foreground = home
-                        }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        event.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE
+                    ) {
+                        foreground = home
+                        latestResumeTime = event.timeStamp
+                        continue
                     }
-                } else {
-                    @Suppress("DEPRECATION")
-                    when (event.eventType) {
-                        UsageEvents.Event.MOVE_TO_FOREGROUND -> {
-                            foreground = eventPackage
+
+                    val eventPackage = event.packageName ?: continue
+                    if (eventPackage.isBlank()) continue
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        when (event.eventType) {
+                            UsageEvents.Event.ACTIVITY_RESUMED -> {
+                                foreground = eventPackage
+                                latestResumeTime = event.timeStamp
+                            }
+                            UsageEvents.Event.ACTIVITY_PAUSED,
+                            UsageEvents.Event.ACTIVITY_STOPPED -> {
+                                if (foreground == eventPackage &&
+                                    event.timeStamp >= latestResumeTime
+                                ) {
+                                    foreground = home
+                                }
+                            }
                         }
-                        UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                            if (foreground == eventPackage) foreground = home
+                    } else {
+                        @Suppress("DEPRECATION")
+                        when (event.eventType) {
+                            UsageEvents.Event.MOVE_TO_FOREGROUND -> {
+                                foreground = eventPackage
+                                latestResumeTime = event.timeStamp
+                            }
+                            UsageEvents.Event.MOVE_TO_BACKGROUND -> {
+                                if (foreground == eventPackage &&
+                                    event.timeStamp >= latestResumeTime
+                                ) {
+                                    foreground = home
+                                }
+                            }
                         }
                     }
                 }
             }
 
             lastUsageQueryTime = now
+
+            // MIUI fallback: use recent UsageStats only when no fresh resume
+            // event was delivered. Never select Shadow War or the launcher.
+            val noFreshResume = latestResumeTime == 0L ||
+                now - latestResumeTime > 10_000L
+
+            if (noFreshResume && foreground == home) {
+                val fallback = try {
+                    usage.queryUsageStats(
+                        UsageStatsManager.INTERVAL_DAILY,
+                        (now - 2 * 60_000L).coerceAtLeast(0L),
+                        now
+                    )
+                        ?.asSequence()
+                        ?.filter {
+                            it.packageName != packageName &&
+                                it.packageName != home &&
+                                it.lastTimeUsed > 0L &&
+                                now - it.lastTimeUsed in 0L..10_000L
+                        }
+                        ?.maxByOrNull { it.lastTimeUsed }
+                        ?.packageName
+                } catch (fallbackError: Exception) {
+                    Log.w(TAG, "UsageStats fallback failed", fallbackError)
+                    null
+                }
+
+                if (!fallback.isNullOrBlank()) {
+                    Log.i(TAG, "Foreground fallback selected: $fallback")
+                    foreground = fallback
+                }
+            }
+
             if (foreground == packageName) foreground = home
+
+            Log.i(
+                TAG,
+                "Foreground detection: result=$foreground, events=$eventCount, " +
+                    "resumeAgeMs=${if (latestResumeTime > 0L) now - latestResumeTime else -1L}"
+            )
+
             lastKnownForegroundPackage = foreground
             foreground
         } catch (e: Exception) {

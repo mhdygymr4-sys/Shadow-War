@@ -11,15 +11,11 @@ data class MtuProbeResult(
 )
 
 object MtuProbe {
-    private const val MIN_MTU = 576
+    private const val MIN_MTU = 1200
     private const val MAX_MTU = 1500
     private const val ATTEMPTS = 7
 
-    private val targets = listOf(
-        "1.1.1.1", "8.8.8.8", "9.9.9.9",
-        "208.67.222.222", "4.2.2.2", "23.52.181.143",
-        "193.251.144.148", "85.132.90.121", "193.251.132.74"
-    )
+    private val targets = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "208.67.222.222", "4.2.2.2")
 
     private data class Sample(
         val transmitted: Int,
@@ -77,7 +73,7 @@ object MtuProbe {
             var value = MIN_MTU
             while (value < maximum) {
                 coarseValues.add(value)
-                value += 256
+                value += 64
             }
             if (coarseValues.lastOrNull() != maximum) coarseValues.add(maximum)
 
@@ -101,11 +97,11 @@ object MtuProbe {
 
             val refinedValues = mutableListOf<Int>()
             for (leader in leaders) {
-                var candidate = (leader.mtu - 32).coerceAtLeast(MIN_MTU)
-                val upper = (leader.mtu + 32).coerceAtMost(maximum)
+                var candidate = (leader.mtu - 24).coerceAtLeast(MIN_MTU)
+                val upper = (leader.mtu + 24).coerceAtMost(maximum)
                 while (candidate <= upper) {
                     refinedValues.add(candidate)
-                    candidate += 16
+                    candidate += 8
                 }
                 refinedValues.add(leader.mtu)
             }

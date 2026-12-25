@@ -1,6 +1,7 @@
 package com.shadowwar
 
 import android.app.Notification
+import android.graphics.Color
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -54,6 +55,8 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_STATE = "com.shadowwar.ENGINE_STATE"
         const val EXTRA_STATE = "state"
         const val ACTION_STOP = "com.shadowwar.STOP_ENGINE"
+        const val ACTION_QUERY = "com.shadowwar.QUERY_ENGINE"
+        const val EXTRA_PACKAGE = "selected_package"
         const val EXTRA_DNS = "dns"
         const val EXTRA_TUNNEL_MTU = "tunnel_mtu"
         const val EXTRA_MTU_STATUS = "mtu_status"
@@ -72,6 +75,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     private var tunnel: ParcelFileDescriptor? = null
     @Volatile private var stopRequested = false
     @Volatile private var appliedTunnelMtu = 0
+    @Volatile private var connectedSinceElapsed = 0L
     @Volatile private var mtuProbeStatus = "MTU probe not run"
     private var dnsAddress = "1.1.1.1"
     @Volatile private var activeRoutedPackage = ""
@@ -98,9 +102,19 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            requestStopEngine()
+        if (intent?.action == ACTION_STOP) { requestStopEngine(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_QUERY) {
+            val current = synchronized(lifecycleLock) {
+                when { engineStarting -> "STARTING"; commandServer != null -> "ENGINE_STARTED"; else -> "STOPPED" }
+            }
+            publish(current)
+            if (current == "STOPPED") stopSelf(startId)
             return START_NOT_STICKY
+        }
+        val requestedPackage = intent?.getStringExtra(EXTRA_PACKAGE).orEmpty()
+        if (requestedPackage.isBlank() || requestedPackage == packageName ||
+            runCatching { packageManager.getApplicationInfo(requestedPackage, 0) }.isFailure) {
+            publish("ERROR: Invalid or missing selected app"); stopSelf(startId); return START_NOT_STICKY
         }
 
         synchronized(lifecycleLock) {
@@ -110,8 +124,10 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                 return START_NOT_STICKY
             }
             stopRequested = false
+            connectedSinceElapsed = 0L
             engineStarting = true
             dnsAddress = intent?.getStringExtra(EXTRA_DNS) ?: "1.1.1.1"
+            activeRoutedPackage = requestedPackage
         }
 
         // Capture a validated physical underlay before establishing this VPN.
@@ -143,8 +159,9 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
                     } else {
                         engineStarting = false
                         startupThread = null
+                        connectedSinceElapsed = SystemClock.elapsedRealtime()
                         publish("ENGINE_STARTED")
-                        updateNotification("Engine active • foreground app routing")
+                        updateNotification("Engine active • fixed app: $activeRoutedPackage")
                         false
                     }
                 }
@@ -308,7 +325,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         ensureNotStopping()
         // If probing is inconclusive, use the physical network's reported MTU.
         // This is a fallback, not a claim that the value passed the probe.
-        val fallbackMtu = underlayMtu.coerceIn(576, 1500)
+        val fallbackMtu = underlayMtu.coerceIn(576, 1280)
         val ipv6Available = hasUsableIPv6()
         val ipv6Enabled = ipv6Available && (
             probe.mtu?.let { it >= 1280 } ?: (fallbackMtu >= 1280)
@@ -376,8 +393,10 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         """.trimIndent()
         this.configTemplate = template
-        val initialPackage = homePackageName()
-        activeRoutedPackage = initialPackage
+        val initialPackage = activeRoutedPackage
+        if (initialPackage.isBlank() || initialPackage == packageName) {
+            throw IllegalStateException("Selected app allow-list is invalid")
+        }
         lastKnownForegroundPackage = initialPackage
         val config = template.replace(
             "__SHADOW_ACTIVE_PACKAGE_JSON__",
@@ -408,7 +427,6 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         ensureNotStopping()
         server.startOrReloadService(config, OverrideOptions())
         ensureNotStopping()
-        startForegroundRoutingMonitor()
 
         markStage("Network monitor registration")
         registerNetworkMonitor()
@@ -987,6 +1005,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         synchronized(lifecycleLock) {
             stopRequested = true
             engineStarting = false
+            connectedSinceElapsed = 0L
             startupThread = null
             server = commandServer
             commandServer = null
@@ -998,6 +1017,7 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         closeResources(server, descriptor, callback)
         if (publishStopped) publish("STOPPED")
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        updateNotification("VPN disconnected")
         stopSelf()
     }
 
@@ -1040,30 +1060,94 @@ class VpnEngineService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun routedAppLabel(): String {
+        val pkg = activeRoutedPackage
+        if (pkg.isBlank()) return "No game selected"
+
+        return try {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(info).toString()
+        } catch (_: Exception) {
+            pkg
+        }
+    }
+
     private fun buildNotification(message: String): Notification {
+        val state = synchronized(lifecycleLock) {
+            when {
+                stopRequested -> "DISCONNECTED"
+                engineStarting -> "CONNECTING"
+                commandServer != null -> "CONNECTED"
+                else -> "DISCONNECTED"
+            }
+        }
+
+        val connected = state == "CONNECTED"
+        val connecting = state == "CONNECTING"
+
+        val game = routedAppLabel()
+        val mtu = if (appliedTunnelMtu > 0) {
+            appliedTunnelMtu.toString()
+        } else {
+            "Auto"
+        }
+        val dns = dnsAddress.ifBlank { "Automatic" }
+
+        val summary = when (state) {
+            "CONNECTED" -> "$game  •  MTU $mtu  •  DNS $dns"
+            "CONNECTING" -> "Starting secure game routing…"
+            else -> "VPN engine is not connected"
+        }
+
+        val expanded = buildString {
+            append("SHADOW WAR  •  ")
+            append(state)
+            append("\n")
+            append("GAME     ")
+            append(game)
+            append("\n")
+            append("MTU        ")
+            append(mtu)
+            append("\n")
+            append("DNS        ")
+            append(dns)
+            if (message.isNotBlank()) {
+                append("\n")
+                append(message)
+            }
+        }
+
         val open = PendingIntent.getActivity(
-            this, 0,
+            this,
+            0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return if (Build.VERSION.SDK_INT >= 26) {
+
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL)
-                .setContentTitle("Shadow War")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("Shadow War")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build()
         }
+
+        return builder
+            .setContentTitle("SHADOW WAR  •  $state")
+            .setContentText(summary)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentIntent(open)
+            .setStyle(Notification.BigTextStyle().bigText(expanded))
+            .setColor(Color.rgb(0, 210, 180))
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(connected)
+            .setWhen(if (connected) connectedSinceElapsed else 0L)
+            .setUsesChronometer(connected)
+            .setChronometerCountDown(false)
+            .setOngoing(connected || connecting)
+            .setAutoCancel(!connected && !connecting)
+            .build()
     }
 
     private fun updateNotification(message: String) {

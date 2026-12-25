@@ -91,8 +91,10 @@ class MainActivity : Activity() {
     private var bestDnsIp = "1.1.1.1"
     @Volatile private var appliedTunnelMtuUi = 0
     @Volatile private var mtuProbeStatusUi = "MTU probe: waiting"
-    private var pendingUsageAccess = false
     private lateinit var routingModeText: TextView
+    private lateinit var appSelector: Spinner
+    private var installedPackages: List<String> = emptyList()
+    private var selectedPackage = ""
     private val vpnRequestCode = 7102
 
     private val engineReceiver = object : BroadcastReceiver() {
@@ -118,22 +120,19 @@ class MainActivity : Activity() {
                         addLog(mtuStatus)
                     }
 
-                    addLog("VPN service started; foreground-app routing configured, traffic not yet verified.")
+                    val routed = intent?.getStringExtra(VpnEngineService.EXTRA_ACTIVE_PACKAGE).orEmpty()
+                    if (routed.isNotBlank()) { selectedPackage = routed; routingModeText.text = "Fixed app: $routed" }
+                    appSelector.isEnabled = false
+                    addLog("VPN started with fixed selected-app filter; traffic not yet verified.")
                     startNetworkMonitor()
                     startVpnRouteVerification()
-                }
-                value == "APP_ROUTED" -> {
-                    val routed = intent?.getStringExtra(VpnEngineService.EXTRA_ACTIVE_PACKAGE).orEmpty()
-                    if (routed.isNotBlank()) {
-                        routingModeText.text = "Routing: $routed"
-                        addLog("Foreground route changed: $routed")
-                    }
                 }
                 value == "STARTING" -> {
                     engineStartingUi = true
                     state.text = "STARTING REAL VPN ENGINE..."
                     start.text = "CANCEL / STOP"
                     start.isEnabled = true
+                    appSelector.isEnabled = false
                 }
                 value.startsWith("ERROR") -> {
                     appliedTunnelMtuUi = 0
@@ -143,6 +142,7 @@ class MainActivity : Activity() {
                     state.text = value
                     start.text = "RETRY ENGINE"
                     start.isEnabled = true
+                    appSelector.isEnabled = true
                     stopNetworkMonitor()
                     stopVpnRouteVerification()
                     addLog(value)
@@ -155,6 +155,7 @@ class MainActivity : Activity() {
                     state.text = "ENGINE STOPPED"
                     start.text = "START ADAPTIVE SCAN"
                     start.isEnabled = true
+                    appSelector.isEnabled = true
                     stopNetworkMonitor()
                     stopVpnRouteVerification()
                     monitor.text = "Monitor idle • start engine to measure"
@@ -229,6 +230,8 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE
         )
         createUi()
+        loadInstalledApps()
+        loadMonitorHistory()
         showNetwork()
         val filter = IntentFilter(VpnEngineService.ACTION_STATE)
         if (Build.VERSION.SDK_INT >= 33) {
@@ -277,8 +280,8 @@ class MainActivity : Activity() {
 
         val routeCard = glass()
         routeCard.addView(sectionHeader("ACTIVE ROUTING", "⇄"))
-        routeCard.addView(label("FOREGROUND APP", 12f, WHITE, true))
-        routingModeText = label("Waiting for active app…", 9f, MUTED)
+        routeCard.addView(label("FIXED SELECTED APP", 12f, WHITE, true))
+        routingModeText = label("Choose an installed app below", 9f, MUTED)
         routeCard.addView(routingModeText)
         left.addView(routeCard, LinearLayout.LayoutParams(-1, -2))
 
@@ -411,6 +414,14 @@ class MainActivity : Activity() {
         networkParams.topMargin = d(6)
         right.addView(networkCard, networkParams)
 
+        val appCard = glass().apply { setPadding(d(10), d(6), d(10), d(5)) }
+        appCard.addView(sectionHeader("ROUTE TARGET", "◈"))
+        appSelector = Spinner(this).apply { isEnabled = true; setBackgroundColor(0xFF14283C.toInt()) }
+        appCard.addView(appSelector, LinearLayout.LayoutParams(-1, d(34)))
+        val appParams = LinearLayout.LayoutParams(-1, d(63))
+        appParams.topMargin = d(5)
+        right.addView(appCard, appParams)
+
         start = Button(this).apply {
             text = "START ADAPTIVE SCAN"
             textSize = 11f
@@ -526,21 +537,87 @@ class MainActivity : Activity() {
         }
     }
 
+
+    private fun loadInstalledApps() {
+        val prefs = getSharedPreferences("shadowwar_settings", MODE_PRIVATE)
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val entries = packageManager.queryIntentActivities(launcher, 0).mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+            if (pkg == packageName) return@mapNotNull null
+            val label = info.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+            pkg to label
+        }.distinctBy { it.first }.sortedBy { it.second.lowercase(Locale.ROOT) }
+
+        installedPackages = entries.map { it.first }
+        if (entries.isEmpty()) {
+            appSelector.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, listOf("No launchable apps found"))
+            appSelector.isEnabled = false
+            return
+        }
+
+        val saved = prefs.getString("selected_package", null)
+        selectedPackage = saved?.takeIf { installedPackages.contains(it) }
+            ?: "com.activision.callofduty.shooter".takeIf { installedPackages.contains(it) }
+            ?: installedPackages.first()
+
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, entries.map { it.second })
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        appSelector.adapter = adapter
+        appSelector.setSelection(installedPackages.indexOf(selectedPackage), false)
+        appSelector.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position in installedPackages.indices && !engineActive && !engineStartingUi) {
+                    selectedPackage = installedPackages[position]
+                    prefs.edit().putString("selected_package", selectedPackage).apply()
+                    routingModeText.text = "Selected: $selectedPackage"
+                }
+            }
+        }
+        routingModeText.text = "Selected: $selectedPackage"
+    }
+
+    private fun loadMonitorHistory() {
+        val prefs = getSharedPreferences("shadowwar_monitor_history", MODE_PRIVATE)
+        synchronized(monitorLock) {
+            fun longs(key: String, target: ArrayDeque<Long>, limit: Int) {
+                prefs.getString(key, "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }
+                    .takeLast(limit).forEach { target.addLast(it) }
+            }
+            fun bools(key: String, target: ArrayDeque<Boolean>, limit: Int) {
+                prefs.getString(key, "").orEmpty().split(',').mapNotNull {
+                    when (it) { "1" -> true; "0" -> false; else -> null }
+                }.takeLast(limit).forEach { target.addLast(it) }
+            }
+            longs("tcp", tcpSamples, 48)
+            longs("dns", udpDnsSamples, 24)
+            longs("stun", udpStunSamples, 24)
+            bools("tcp_ok", monitorSuccess, 24)
+            bools("dns_ok", udpDnsSuccess, 24)
+            bools("stun_ok", udpStunSuccess, 24)
+        }
+    }
+
+    private fun saveMonitorHistoryLocked() {
+        fun longs(v: ArrayDeque<Long>) = v.joinToString(",")
+        fun bools(v: ArrayDeque<Boolean>) = v.joinToString(",") { if (it) "1" else "0" }
+        getSharedPreferences("shadowwar_monitor_history", MODE_PRIVATE).edit()
+            .putString("tcp", longs(tcpSamples))
+            .putString("dns", longs(udpDnsSamples))
+            .putString("stun", longs(udpStunSamples))
+            .putString("tcp_ok", bools(monitorSuccess))
+            .putString("dns_ok", bools(udpDnsSuccess))
+            .putString("stun_ok", bools(udpStunSuccess))
+            .apply()
+    }
+
     // TCP and UDP-DNS probes are diagnostic baselines, NOT game-server ping.
     // Delta between TCP samples is explicitly not labelled as UDP jitter.
     private fun startNetworkMonitor() {
         if (!activityVisible || !engineActive) return
         if (monitorTask?.isCancelled == false && monitorTask?.isDone == false) return
 
-        synchronized(monitorLock) {
-            monitorSuccess.clear()
-            udpDnsSuccess.clear()
-            udpStunSuccess.clear()
-            tcpSamples.clear()
-            udpDnsSamples.clear()
-            udpStunSamples.clear()
-            latestTunRate = "TUN rate: waiting for counters"
-        }
+        latestTunRate = "TUN rate: waiting for counters"
 
         monitor.text = "Sampling TCP + UDP-DNS + UDP-STUN stability..."
         monitorTask = monitorExecutor.scheduleWithFixedDelay({
@@ -583,6 +660,7 @@ class MainActivity : Activity() {
                 while (tcpSamples.size > 48) tcpSamples.removeFirst()
                 while (udpDnsSamples.size > 24) udpDnsSamples.removeFirst()
                 while (udpStunSamples.size > 24) udpStunSamples.removeFirst()
+                saveMonitorHistoryLocked()
 
                 val tcpValues = tcpSamples.toList()
                 val dnsValues = udpDnsSamples.toList()
@@ -791,14 +869,6 @@ class MainActivity : Activity() {
     private fun stopNetworkMonitor() {
         monitorTask?.cancel(true)
         monitorTask = null
-        synchronized(monitorLock) {
-            monitorSuccess.clear()
-            udpDnsSuccess.clear()
-            udpStunSuccess.clear()
-            tcpSamples.clear()
-            udpDnsSamples.clear()
-            udpStunSamples.clear()
-        }
     }
 
     // Read interface counters using sysfs first, then procfs as fallback.
@@ -969,35 +1039,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun hasUsageAccess(): Boolean {
-        return try {
-            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-            appOps.checkOpNoThrow(
-                AppOpsManager.OPSTR_GET_USAGE_STATS,
-                android.os.Process.myUid(),
-                packageName
-            ) == AppOpsManager.MODE_ALLOWED
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     private fun requestVpnPermission() {
-        if (!hasUsageAccess()) {
-            pendingUsageAccess = true
-            state.text = "USAGE ACCESS REQUIRED"
-            addLog("Grant Usage Access to enable foreground-app routing.")
-            try {
-                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-            } catch (e: Exception) {
-                pendingUsageAccess = false
-                state.text = "CANNOT OPEN USAGE ACCESS SETTINGS"
-                addLog("Usage Access settings error: ${e.message}")
-                start.isEnabled = true
-            }
-            return
-        }
-
         val permissionIntent = VpnService.prepare(this)
         if (permissionIntent != null) {
             startActivityForResult(permissionIntent, vpnRequestCode)
@@ -1009,6 +1051,8 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         activityVisible = true
+        val query = Intent(this, VpnEngineService::class.java).apply { action = VpnEngineService.ACTION_QUERY }
+        try { startService(query) } catch (_: Exception) {}
         if (engineActive) {
             startNetworkMonitor()
             startVpnRouteVerification()
@@ -1024,20 +1068,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (pendingUsageAccess) {
-            pendingUsageAccess = false
-            if (hasUsageAccess()) {
-                addLog("Usage Access granted.")
-                requestVpnPermission()
-            } else {
-                state.text = "USAGE ACCESS NOT GRANTED"
-                addLog("Foreground routing requires Usage Access.")
-                start.isEnabled = true
-            }
-        }
     }
 
-    @Deprecated("Android VPN consent callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == vpnRequestCode) {
@@ -1051,8 +1083,13 @@ class MainActivity : Activity() {
     }
 
     private fun startWholeDeviceEngine() {
+        val target = selectedPackage.takeIf { installedPackages.contains(it) }
+        if (target.isNullOrBlank()) {
+            state.text = "SELECT AN INSTALLED APP"; start.isEnabled = true; return
+        }
         val intent = Intent(this, VpnEngineService::class.java).apply {
             putExtra(VpnEngineService.EXTRA_DNS, bestDnsIp)
+            putExtra(VpnEngineService.EXTRA_PACKAGE, target)
         }
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
